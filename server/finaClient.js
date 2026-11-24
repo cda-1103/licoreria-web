@@ -1,11 +1,27 @@
 const FINA_API_BASE = 'https://api.finapartner.com';
-const TENANT_ID = process.env.FINA_TENANT_ID || 'bbtiendadelicores';
-const REFERER = `https://${TENANT_ID}.finapartner.com/`;
 const TIMEZONE = 'America/Caracas';
+const BROWSER_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-let inMemoryFinaToken: string | null = null;
+function getTenantId() {
+  return (process.env.FINA_TENANT_ID || 'bbtiendadelicores').trim();
+}
 
-export function decodeJwtExp(token: string): number | null {
+function getOrigin() {
+  return `https://${getTenantId()}.finapartner.com`;
+}
+
+function getReferer() {
+  return `${getOrigin()}/`;
+}
+
+let inMemoryFinaToken = null;
+let inMemoryLastSyncAt = null;
+let inMemoryLastSyncCount = null;
+let inMemoryLastSyncError = null;
+let inFlightSyncPromise = null;
+
+export function decodeJwtExp(token) {
   if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length < 2) return null;
@@ -23,15 +39,15 @@ export function decodeJwtExp(token: string): number | null {
   }
 }
 
-export function isJwtExpired(token: string, bufferMinutes = 15): boolean {
+export function isJwtExpired(token, bufferMinutes = 15) {
   const expSeconds = decodeJwtExp(token);
   if (!expSeconds) return true;
   const nowSeconds = Math.floor(Date.now() / 1000);
   return expSeconds <= nowSeconds + bufferMinutes * 60;
 }
 
-function cleanSupabaseUrl(input?: string): string {
-  let u = (input || '').trim().replace(/^["']+|["']+$/g, '').trim();
+function cleanSupabaseUrl(input) {
+  let u = String(input || '').trim().replace(/^["']+|["']+$/g, '').trim();
   if (!u) return '';
   if (u.includes('supabase.com/dashboard/project/')) {
     const match = u.match(/project\/([a-zA-Z0-9_-]+)/);
@@ -39,7 +55,11 @@ function cleanSupabaseUrl(input?: string): string {
   }
   if (/^[a-z0-9]{15,30}$/i.test(u)) return `https://${u}.supabase.co`;
   if (!u.startsWith('http://') && !u.startsWith('https://')) u = `https://${u}`;
-  u = u.replace(/\/+$/, '').replace(/\/rest\/v1\/?$/, '').replace(/\/rest\/?$/, '').replace(/\/auth\/v1\/?$/, '');
+  u = u
+    .replace(/\/+$/, '')
+    .replace(/\/rest\/v1\/?$/, '')
+    .replace(/\/rest\/?$/, '')
+    .replace(/\/auth\/v1\/?$/, '');
   try {
     const p = new URL(u);
     return `${p.protocol}//${p.host}`;
@@ -50,11 +70,13 @@ function cleanSupabaseUrl(input?: string): string {
 
 function getSupabaseServerConfig() {
   const url = cleanSupabaseUrl(process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL);
-  const key = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY || '').trim();
-  return { url, key };
+  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const anonKey = (process.env.VITE_SUPABASE_ANON_KEY || '').trim();
+  const key = serviceKey || anonKey;
+  return { url, key, hasServiceRole: Boolean(serviceKey) };
 }
 
-export async function getCachedTokenFromSupabase(): Promise<string | null> {
+export async function getCachedTokenFromSupabase() {
   const { url, key } = getSupabaseServerConfig();
   if (!url || !key) return null;
 
@@ -69,7 +91,7 @@ export async function getCachedTokenFromSupabase(): Promise<string | null> {
     });
 
     if (!res.ok) return null;
-    const data = (await res.json()) as Array<{ x_access_token?: string }>;
+    const data = await res.json();
     if (Array.isArray(data) && data.length > 0 && data[0].x_access_token) {
       const token = data[0].x_access_token;
       if (!isJwtExpired(token, 15)) return token;
@@ -80,7 +102,7 @@ export async function getCachedTokenFromSupabase(): Promise<string | null> {
   return null;
 }
 
-export async function saveTokenToSupabase(token: string): Promise<void> {
+export async function saveTokenToSupabase(token) {
   const { url, key } = getSupabaseServerConfig();
   if (!url || !key || !token) return;
 
@@ -110,12 +132,13 @@ export async function saveTokenToSupabase(token: string): Promise<void> {
   }
 }
 
-export async function loginToFina(): Promise<string> {
-  const email = process.env.FINA_EMAIL;
-  const password = process.env.FINA_PASSWORD;
+export async function loginToFina() {
+  const email = (process.env.FINA_EMAIL || '').trim();
+  const password = (process.env.FINA_PASSWORD || '').trim();
+  const tenantId = getTenantId();
 
   if (!email || !password) {
-    throw new Error('Configura FINA_EMAIL y FINA_PASSWORD en las variables de entorno del servidor.');
+    throw new Error('Faltan las variables FINA_EMAIL y/o FINA_PASSWORD en el servidor (Vercel → Environment Variables).');
   }
 
   const res = await fetch(`${FINA_API_BASE}/api/auth/signin`, {
@@ -123,22 +146,24 @@ export async function loginToFina(): Promise<string> {
     headers: {
       accept: 'application/json, text/plain, */*',
       'content-type': 'application/json',
-      tenantid: TENANT_ID,
-      Referer: REFERER,
+      tenantid: tenantId,
+      Origin: getOrigin(),
+      Referer: getReferer(),
+      'User-Agent': BROWSER_USER_AGENT,
     },
     body: JSON.stringify({
       email,
       password,
-      tenantId: TENANT_ID,
+      tenantId,
     }),
   });
 
   if (!res.ok) {
-    const errorBody = await res.text();
-    throw new Error(`Fina login error (${res.status}): ${errorBody}`);
+    const errorBody = await res.text().catch(() => '');
+    throw new Error(`Fina login error (HTTP ${res.status}): ${errorBody.slice(0, 200)}`);
   }
 
-  const json = (await res.json()) as Record<string, any>;
+  const json = await res.json();
   const token =
     json?.data?.token ||
     json?.data?.accessToken ||
@@ -155,7 +180,7 @@ export async function loginToFina(): Promise<string> {
   return token;
 }
 
-export async function getValidFinaToken(forceRefresh = false): Promise<string> {
+export async function getValidFinaToken(forceRefresh = false) {
   if (!forceRefresh) {
     if (inMemoryFinaToken && !isJwtExpired(inMemoryFinaToken, 15)) {
       return inMemoryFinaToken;
@@ -172,16 +197,19 @@ export async function getValidFinaToken(forceRefresh = false): Promise<string> {
   return newToken;
 }
 
-export async function fetchFina(endpoint: string, options: RequestInit = {}): Promise<Response> {
+export async function fetchFina(endpoint, options = {}) {
   const url = endpoint.startsWith('http')
     ? endpoint
     : `${FINA_API_BASE}${endpoint.startsWith('/') ? '' : '/'}${endpoint}`;
 
+  const tenantId = getTenantId();
   let token = await getValidFinaToken();
   const reqHeaders = new Headers(options.headers || {});
   reqHeaders.set('accept', 'application/json, text/plain, */*');
-  reqHeaders.set('tenantid', TENANT_ID);
-  reqHeaders.set('Referer', REFERER);
+  reqHeaders.set('tenantid', tenantId);
+  reqHeaders.set('Origin', getOrigin());
+  reqHeaders.set('Referer', getReferer());
+  reqHeaders.set('User-Agent', BROWSER_USER_AGENT);
   reqHeaders.set('timezone', TIMEZONE);
   reqHeaders.set('x-access-token', token);
   reqHeaders.delete('if-none-match');
@@ -199,59 +227,146 @@ export async function fetchFina(endpoint: string, options: RequestInit = {}): Pr
 }
 
 export function getFinaStatus() {
-  const { url, key } = getSupabaseServerConfig();
+  const { url, key, hasServiceRole } = getSupabaseServerConfig();
+  const hasEmail = Boolean((process.env.FINA_EMAIL || '').trim());
+  const hasPass = Boolean((process.env.FINA_PASSWORD || '').trim());
+
+  const missingVars = [];
+  if (!hasEmail) missingVars.push('FINA_EMAIL');
+  if (!hasPass) missingVars.push('FINA_PASSWORD');
+  if (!url) missingVars.push('SUPABASE_URL / VITE_SUPABASE_URL');
+  if (!key) missingVars.push('SUPABASE_SERVICE_ROLE_KEY / VITE_SUPABASE_ANON_KEY');
+
   return {
-    finaConfigured: Boolean(process.env.FINA_EMAIL && process.env.FINA_PASSWORD),
+    finaConfigured: hasEmail && hasPass,
     supabaseConfigured: Boolean(url && key),
-    tenantId: TENANT_ID,
+    hasServiceRole,
+    missingVars,
+    tenantId: getTenantId(),
   };
 }
 
-async function fetchAllFinaPages(
-  buildPath: (page: number, pageSize: number) => string,
-  extractKey: 'products' | 'data',
-  pageSize = 100
-): Promise<any[]> {
-  const all: any[] = [];
-  const maxPages = 50;
+export async function getLastSyncTimestampFromSupabase() {
+  const { url, key } = getSupabaseServerConfig();
+  if (!url || !key) return inMemoryLastSyncAt;
 
-  for (let page = 1; page <= maxPages; page++) {
-    const res = await fetchFina(buildPath(page, pageSize), { method: 'GET' });
+  try {
+    const res = await fetch(
+      `${url}/rest/v1/productos?select=ultima_sincronizacion&ultima_sincronizacion=not.is.null&order=ultima_sincronizacion.desc&limit=1`,
+      {
+        method: 'GET',
+        headers: {
+          apikey: key,
+          Authorization: `Bearer ${key}`,
+          Accept: 'application/json',
+        },
+      }
+    );
+    if (!res.ok) return inMemoryLastSyncAt;
+    const rows = await res.json();
+    const dbTs = rows?.[0]?.ultima_sincronizacion || null;
+    if (dbTs && (!inMemoryLastSyncAt || new Date(dbTs).getTime() > new Date(inMemoryLastSyncAt).getTime())) {
+      inMemoryLastSyncAt = dbTs;
+    }
+    return inMemoryLastSyncAt;
+  } catch {
+    return inMemoryLastSyncAt;
+  }
+}
+
+export async function getFinaStatusWithLastSync() {
+  const base = getFinaStatus();
+  const lastSyncAt = await getLastSyncTimestampFromSupabase();
+  return {
+    ...base,
+    autoSyncIntervalSec: 60,
+    isSyncing: Boolean(inFlightSyncPromise),
+    lastSyncAt,
+    lastSyncCount: inMemoryLastSyncCount,
+    lastSyncError: inMemoryLastSyncError,
+  };
+}
+
+function extractPageList(payload, extractKey) {
+  if (Array.isArray(payload?.[extractKey])) return payload[extractKey];
+  if (Array.isArray(payload?.data)) return payload.data;
+  if (Array.isArray(payload?.products)) return payload.products;
+  return [];
+}
+
+async function fetchSingleFinaPage(path, page, extractKey, attempt = 1) {
+  try {
+    const res = await fetchFina(path, { method: 'GET' });
     if (!res.ok) {
+      if ((res.status === 429 || res.status >= 500) && attempt < 2) {
+        await new Promise((r) => setTimeout(r, 450));
+        return fetchSingleFinaPage(path, page, extractKey, attempt + 1);
+      }
       const errText = await res.text().catch(() => '');
       throw new Error(`Fina respondió HTTP ${res.status} en página ${page}: ${errText.slice(0, 160)}`);
     }
-
-    const payload = (await res.json()) as any;
-    const list = Array.isArray(payload?.[extractKey])
-      ? payload[extractKey]
-      : Array.isArray(payload?.data)
-      ? payload.data
-      : Array.isArray(payload?.products)
-      ? payload.products
-      : [];
-
-    if (list.length === 0) break;
-    all.push(...list);
-
+    const payload = await res.json();
+    const list = extractPageList(payload, extractKey);
     const totalPages = Number(payload?.totalPages || payload?.pagination?.totalPages || 0);
-    if (totalPages > 0 && page >= totalPages) break;
-    if (list.length < pageSize) break;
+    return { list, totalPages };
+  } catch (err) {
+    if (attempt < 2) {
+      await new Promise((r) => setTimeout(r, 450));
+      return fetchSingleFinaPage(path, page, extractKey, attempt + 1);
+    }
+    throw err;
+  }
+}
+
+async function fetchAllFinaPages(buildPath, extractKey, pageSize = 100) {
+  const maxPages = 50;
+  const first = await fetchSingleFinaPage(buildPath(1, pageSize), 1, extractKey);
+  if (first.list.length === 0) return [];
+
+  const all = [...first.list];
+
+  if (first.totalPages > 1) {
+    const lastPage = Math.min(first.totalPages, maxPages);
+    const remainingPages = [];
+    for (let p = 2; p <= lastPage; p++) remainingPages.push(p);
+
+    // Lotes paralelos de 3 páginas para ser rápido en Serverless sin saturar Fina
+    const concurrency = 3;
+    for (let i = 0; i < remainingPages.length; i += concurrency) {
+      const batch = remainingPages.slice(i, i + concurrency);
+      const results = await Promise.all(
+        batch.map((p) => fetchSingleFinaPage(buildPath(p, pageSize), p, extractKey))
+      );
+      for (const r of results) {
+        if (r.list.length > 0) all.push(...r.list);
+      }
+    }
+    return all;
+  }
+
+  if (first.list.length < pageSize) return all;
+
+  for (let page = 2; page <= maxPages; page++) {
+    const next = await fetchSingleFinaPage(buildPath(page, pageSize), page, extractKey);
+    if (next.list.length === 0) break;
+    all.push(...next.list);
+    if (next.list.length < pageSize) break;
   }
 
   return all;
 }
 
-function getPrincipalChannelPrice(product: any): number {
-  const channels = product?.salesChannels && typeof product.salesChannels === 'object'
-    ? Object.values(product.salesChannels)
-    : [];
+function getPrincipalChannelPrice(product) {
+  const channels =
+    product?.salesChannels && typeof product.salesChannels === 'object'
+      ? Object.values(product.salesChannels)
+      : [];
 
   const principal = channels.find(
-    (ch: any) =>
+    (ch) =>
       String(ch?.name || '').trim().toLowerCase() === 'principal' ||
       ch?.salesChannelId === '688913251860c52c656c4f8d'
-  ) as any;
+  );
 
   if (principal && principal.sellingPrice !== undefined && principal.sellingPrice !== null) {
     return Number(principal.sellingPrice) || 0;
@@ -260,12 +375,12 @@ function getPrincipalChannelPrice(product: any): number {
   return Number(product?.sellingPrice ?? product?.price ?? 0) || 0;
 }
 
-function getInventoryStock(invItem: any): number {
+function getInventoryStock(invItem) {
   if (Array.isArray(invItem?.items) && invItem.items.length > 0) {
-    const sumLots = invItem.items.reduce((acc: number, lot: any) => {
+    const sumLots = invItem.items.reduce((acc, lot) => {
       if (typeof lot?.amount === 'number') return acc + lot.amount;
       if (Array.isArray(lot?.locationData)) {
-        return acc + lot.locationData.reduce((s: number, loc: any) => s + (Number(loc?.amount) || 0), 0);
+        return acc + lot.locationData.reduce((s, loc) => s + (Number(loc?.amount) || 0), 0);
       }
       return acc;
     }, 0);
@@ -274,7 +389,7 @@ function getInventoryStock(invItem: any): number {
 
   if (Array.isArray(invItem?.skuVariations) && invItem.skuVariations.length > 0) {
     const varSum = invItem.skuVariations.reduce(
-      (acc: number, v: any) => acc + (Number(v?.amountVariation) || 0),
+      (acc, v) => acc + (Number(v?.amountVariation) || 0),
       0
     );
     if (varSum > 0) return Math.floor(varSum);
@@ -283,43 +398,83 @@ function getInventoryStock(invItem: any): number {
   return Math.max(0, Math.floor(Number(invItem?.totalAmount ?? invItem?.stock ?? invItem?.amount ?? 0)));
 }
 
-export async function syncFinaInventory(
-  customEndpoint?: string,
-  userJwt?: string
-): Promise<{ synced: number; source: string; probe: string[] }> {
-  const status = getFinaStatus();
-  if (!status.finaConfigured) {
-    throw new Error('Faltan credenciales de Fina (FINA_EMAIL / FINA_PASSWORD) en el servidor.');
+export async function syncFinaInventoryIfStale(options = {}) {
+  const { minIntervalSec = 55, force = false, customEndpoint, userJwt } = options;
+
+  if (inFlightSyncPromise) {
+    return inFlightSyncPromise;
   }
 
-  // 1. Obtener precios de venta del Canal Principal
+  if (!force) {
+    const lastTs = await getLastSyncTimestampFromSupabase();
+    if (lastTs) {
+      const ageSec = (Date.now() - new Date(lastTs).getTime()) / 1000;
+      if (ageSec >= 0 && ageSec < minIntervalSec) {
+        return {
+          synced: inMemoryLastSyncCount ?? 0,
+          source: 'reciente (cache 60s)',
+          probe: [`Última sincronización hace ${Math.floor(ageSec)}s`],
+          skipped: true,
+          lastSyncAt: lastTs,
+        };
+      }
+    }
+  }
+
+  inFlightSyncPromise = (async () => {
+    try {
+      const result = await syncFinaInventory(customEndpoint, userJwt);
+      inMemoryLastSyncAt = new Date().toISOString();
+      inMemoryLastSyncCount = result.synced;
+      inMemoryLastSyncError = null;
+      return { ...result, skipped: false, lastSyncAt: inMemoryLastSyncAt };
+    } catch (err) {
+      inMemoryLastSyncError = err instanceof Error ? err.message : 'Error sincronizando con Fina';
+      throw err;
+    } finally {
+      inFlightSyncPromise = null;
+    }
+  })();
+
+  return inFlightSyncPromise;
+}
+
+export async function syncFinaInventory(customEndpoint, userJwt) {
+  const status = getFinaStatus();
+  if (!status.finaConfigured) {
+    throw new Error(
+      `Faltan credenciales de Fina en el servidor (${status.missingVars.join(', ')}). Agrégalas en Vercel → Settings → Environment Variables y haz Redeploy.`
+    );
+  }
+
+  await getValidFinaToken();
+
   const priceEndpointTemplate =
     (customEndpoint || process.env.FINA_PRODUCTS_ENDPOINT || '').trim() ||
     '/api/pos/sales-channel/products?currentPage={page}&pageSize={pageSize}&search=&type=item';
 
-  const priceProducts = await fetchAllFinaPages(
-    (page, pageSize) =>
-      priceEndpointTemplate.includes('{page}')
-        ? priceEndpointTemplate
-            .replaceAll('{page}', String(page))
-            .replaceAll('{pageSize}', String(pageSize))
-        : `${priceEndpointTemplate}${priceEndpointTemplate.includes('?') ? '&' : '?'}currentPage=${page}&pageSize=${pageSize}`,
-    'products',
-    100
-  );
+  const [priceProducts, inventoryItems] = await Promise.all([
+    fetchAllFinaPages(
+      (page, pageSize) =>
+        priceEndpointTemplate.includes('{page}')
+          ? priceEndpointTemplate
+              .replaceAll('{page}', String(page))
+              .replaceAll('{pageSize}', String(pageSize))
+          : `${priceEndpointTemplate}${priceEndpointTemplate.includes('?') ? '&' : '?'}currentPage=${page}&pageSize=${pageSize}`,
+      'products',
+      100
+    ),
+    fetchAllFinaPages(
+      (page, pageSize) =>
+        `/api/inventory?currentPage=${page}&pageSize=${pageSize}&search=&sortedColumn=updatedAt&sortedDirection=desc&useScore=false&useSecurityStock=false`,
+      'data',
+      100
+    ),
+  ]);
 
-  // 2. Obtener cantidades reales desde /api/inventory
-  const inventoryItems = await fetchAllFinaPages(
-    (page, pageSize) =>
-      `/api/inventory?currentPage=${page}&pageSize=${pageSize}&search=&sortedColumn=updatedAt&sortedDirection=desc&useScore=false&useSecurityStock=false`,
-    'data',
-    100
-  );
-
-  // Mapear inventario completo por _id, SKU (lowercase) y nombre normalizado
-  const invById = new Map<string, any>();
-  const invBySku = new Map<string, any>();
-  const invByName = new Map<string, any>();
+  const invById = new Map();
+  const invBySku = new Map();
+  const invByName = new Map();
 
   for (const inv of inventoryItems) {
     if (inv?._id) invById.set(String(inv._id).trim(), inv);
@@ -333,17 +488,8 @@ export async function syncFinaInventory(
     }
   }
 
-  type NormalizedSyncItem = {
-    sku: string;
-    alt_sku: string | null;
-    nombre: string;
-    precio_usd: number;
-    stock: number;
-    categoria_nombre: string;
-  };
-
-  const dedupMap = new Map<string, NormalizedSyncItem>();
-  const seenNames = new Set<string>();
+  const dedupMap = new Map();
+  const seenNames = new Set();
 
   for (const prod of priceProducts) {
     const prodId = prod?._id ? String(prod._id).trim() : '';
@@ -379,7 +525,6 @@ export async function syncFinaInventory(
     seenNames.add(nameKey);
   }
 
-  // Respaldo: incluir cualquier artículo presente en /api/inventory que no vino en sales-channel
   for (const inv of inventoryItems) {
     const nameRaw = String(inv?.name || '').trim();
     if (!nameRaw) continue;
@@ -410,16 +555,14 @@ export async function syncFinaInventory(
     `Productos unificados: ${normalized.length}`,
   ];
 
-  const { url, key } = getSupabaseServerConfig();
+  const { url, key, hasServiceRole } = getSupabaseServerConfig();
   if (!url || !key) {
-    return {
-      synced: normalized.length,
-      source: '/api/pos/sales-channel/products + /api/inventory',
-      probe: probeLog,
-    };
+    throw new Error(
+      'Faltan variables de Supabase en el servidor (SUPABASE_URL / VITE_SUPABASE_URL y SUPABASE_SERVICE_ROLE_KEY / VITE_SUPABASE_ANON_KEY).'
+    );
   }
 
-  const authBearer = process.env.SUPABASE_SERVICE_ROLE_KEY ? key : userJwt || key;
+  const authBearer = hasServiceRole ? key : userJwt || key;
 
   const rpcRes = await fetch(`${url}/rest/v1/rpc/sincronizar_productos_fina`, {
     method: 'POST',
@@ -432,7 +575,7 @@ export async function syncFinaInventory(
   });
 
   if (rpcRes.ok) {
-    if (process.env.SUPABASE_SERVICE_ROLE_KEY || userJwt) {
+    if (hasServiceRole || userJwt) {
       await cleanupDuplicateAndStaleRest(url, key, authBearer, normalized).catch(() => {});
     }
     return {
@@ -447,7 +590,6 @@ export async function syncFinaInventory(
     throw new Error(`Error sincronizando con Supabase: ${errText}`);
   }
 
-  // Fallback directo vía PostgREST cuando la función RPC aún no fue creada en Supabase
   await upsertProductsDirectRest(url, key, authBearer, normalized);
 
   return {
@@ -457,25 +599,18 @@ export async function syncFinaInventory(
   };
 }
 
-function slugifyCategory(name: string): string {
-  return name
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '') || 'general';
+function slugifyCategory(name) {
+  return (
+    name
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'general'
+  );
 }
 
-async function cleanupDuplicateAndStaleRest(
-  url: string,
-  key: string,
-  authBearer: string,
-  items: Array<{
-    sku: string;
-    alt_sku?: string | null;
-    nombre: string;
-  }>
-): Promise<void> {
+async function cleanupDuplicateAndStaleRest(url, key, authBearer, items) {
   const headers = {
     apikey: key,
     Authorization: `Bearer ${authBearer}`,
@@ -488,21 +623,9 @@ async function cleanupDuplicateAndStaleRest(
   );
   if (!res.ok) return;
 
-  const existing = (await res.json()) as Array<{
-    id: string;
-    sku: string;
-    nombre: string;
-    stock?: number;
-    precio_usd?: number;
-    precio_bloqueado?: boolean;
-    imagen_url?: string | null;
-    destacado?: boolean;
-    activo?: boolean;
-    ultima_sincronizacion?: string | null;
-  }>;
-
+  const existing = await res.json();
   const canonicalSkuSet = new Set(items.map((i) => i.sku.trim().toLowerCase()));
-  const byName = new Map<string, typeof existing>();
+  const byName = new Map();
 
   for (const row of existing) {
     const k = String(row.nombre || '').trim().toLowerCase();
@@ -512,7 +635,6 @@ async function cleanupDuplicateAndStaleRest(
     byName.set(k, arr);
   }
 
-  // 1. Eliminar o desactivar duplicados por nombre (conservando la fila con SKU canónico)
   for (const group of byName.values()) {
     if (group.length <= 1) continue;
     const sorted = [...group].sort((a, b) => {
@@ -525,8 +647,7 @@ async function cleanupDuplicateAndStaleRest(
     const keeper = sorted[0];
     const dups = sorted.slice(1);
 
-    // Preservar imagen/destacado/precio_bloqueado si estaban en un duplicado
-    const patchKeeper: Record<string, any> = {};
+    const patchKeeper = {};
     for (const d of dups) {
       if (!keeper.imagen_url && d.imagen_url && !patchKeeper.imagen_url) patchKeeper.imagen_url = d.imagen_url;
       if (!keeper.destacado && d.destacado) patchKeeper.destacado = true;
@@ -558,7 +679,6 @@ async function cleanupDuplicateAndStaleRest(
     }
   }
 
-  // 2. Desactivar productos huérfanos de Fina que ya no están en el catálogo actual (si fue sync completo)
   if (items.length >= 50) {
     const staleIds = existing
       .filter((row) => {
@@ -580,39 +700,25 @@ async function cleanupDuplicateAndStaleRest(
   }
 }
 
-async function upsertProductsDirectRest(
-  url: string,
-  key: string,
-  authBearer: string,
-  items: Array<{
-    sku: string;
-    alt_sku?: string | null;
-    nombre: string;
-    precio_usd: number;
-    stock: number;
-    categoria_nombre: string;
-  }>
-): Promise<void> {
+async function upsertProductsDirectRest(url, key, authBearer, items) {
   const headers = {
     apikey: key,
     Authorization: `Bearer ${authBearer}`,
     'Content-Type': 'application/json',
   };
 
-  // 1. Leer categorías actuales
   const catRes = await fetch(`${url}/rest/v1/categorias?select=id,nombre,slug&limit=1000`, {
     headers,
   });
   if (!catRes.ok) {
     throw new Error(`Error leyendo categorías de Supabase: ${await catRes.text()}`);
   }
-  const existingCats = (await catRes.json()) as Array<{ id: string; nombre: string; slug: string }>;
-  const catByLower = new Map<string, string>();
+  const existingCats = await catRes.json();
+  const catByLower = new Map();
   existingCats.forEach((c) => {
     if (c.nombre) catByLower.set(c.nombre.trim().toLowerCase(), c.id);
   });
 
-  // Crear categorías faltantes
   const missingCatNames = Array.from(
     new Set(items.map((i) => i.categoria_nombre.trim()).filter((n) => n && !catByLower.has(n.toLowerCase())))
   );
@@ -632,7 +738,7 @@ async function upsertProductsDirectRest(
       body: JSON.stringify(toInsert),
     });
     if (insCatRes.ok) {
-      const createdCats = (await insCatRes.json()) as Array<{ id: string; nombre: string }>;
+      const createdCats = await insCatRes.json();
       createdCats.forEach((c) => {
         if (c.nombre && c.id) catByLower.set(c.nombre.trim().toLowerCase(), c.id);
       });
@@ -641,14 +747,13 @@ async function upsertProductsDirectRest(
       headers,
     });
     if (refreshCatRes.ok) {
-      const refreshed = (await refreshCatRes.json()) as Array<{ id: string; nombre: string }>;
+      const refreshed = await refreshCatRes.json();
       refreshed.forEach((c) => {
         if (c.nombre && c.id) catByLower.set(c.nombre.trim().toLowerCase(), c.id);
       });
     }
   }
 
-  // 2. Leer productos existentes para respetar precio_bloqueado = true
   const prodRes = await fetch(
     `${url}/rest/v1/productos?select=sku,precio_bloqueado,precio_usd,categoria_id&limit=10000`,
     { headers }
@@ -656,12 +761,7 @@ async function upsertProductsDirectRest(
   if (!prodRes.ok) {
     throw new Error(`Error leyendo productos de Supabase: ${await prodRes.text()}`);
   }
-  const existingProds = (await prodRes.json()) as Array<{
-    sku: string;
-    precio_bloqueado?: boolean;
-    precio_usd?: number;
-    categoria_id?: string | null;
-  }>;
+  const existingProds = await prodRes.json();
   const prodBySku = new Map(existingProds.map((p) => [p.sku, p]));
 
   const nowIso = new Date().toISOString();
@@ -681,7 +781,6 @@ async function upsertProductsDirectRest(
     };
   });
 
-  // 3. Upsert en lotes de 200
   const chunkSize = 200;
   for (let i = 0; i < rowsToUpsert.length; i += chunkSize) {
     const chunk = rowsToUpsert.slice(i, i + chunkSize);

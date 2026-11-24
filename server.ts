@@ -1,44 +1,17 @@
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createServer as createViteServer } from 'vite';
-import { getFinaStatus, syncFinaInventory } from './server/finaClient.ts';
+import {
+  getFinaStatus,
+  getFinaStatusWithLastSync,
+  syncFinaInventoryIfStale,
+} from './server/finaClient.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = 3000;
-const AUTO_SYNC_INTERVAL_MS = 30_000;
+const AUTO_SYNC_INTERVAL_MS = 60_000;
 
 let cachedBcvRate: { rate: number; updatedAt: number } | null = null;
-
-let syncInProgress = false;
-let lastSyncAt: string | null = null;
-let lastSyncCount: number | null = null;
-let lastSyncError: string | null = null;
-
-async function runFinaSync(customEndpoint?: string, userJwt?: string) {
-  if (syncInProgress) {
-    return {
-      synced: lastSyncCount ?? 0,
-      source: 'en curso',
-      probe: ['Sincronización ya en progreso'],
-      skipped: true,
-    };
-  }
-
-  syncInProgress = true;
-  try {
-    const result = await syncFinaInventory(customEndpoint, userJwt);
-    lastSyncAt = new Date().toISOString();
-    lastSyncCount = result.synced;
-    lastSyncError = null;
-    return result;
-  } catch (err) {
-    lastSyncError = err instanceof Error ? err.message : 'Error sincronizando con Fina';
-    throw err;
-  } finally {
-    syncInProgress = false;
-  }
-}
 
 async function startServer() {
   const app = express();
@@ -76,31 +49,61 @@ async function startServer() {
     }
   });
 
-  app.get('/api/fina/status', (_req, res) => {
-    res.json({
-      ...getFinaStatus(),
-      autoSyncIntervalSec: AUTO_SYNC_INTERVAL_MS / 1000,
-      isSyncing: syncInProgress,
-      lastSyncAt,
-      lastSyncCount,
-      lastSyncError,
-    });
-  });
-
-  app.post('/api/fina/sync', async (req, res) => {
+  app.get('/api/fina/status', async (_req, res) => {
     try {
-      const customEndpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint : undefined;
-      const authHeader = req.headers.authorization || '';
-      const userJwt = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
-      const result = await runFinaSync(customEndpoint, userJwt);
-      res.json({ ok: true, ...result, lastSyncAt });
+      const status = await getFinaStatusWithLastSync();
+      res.json(status);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Error sincronizando con Fina';
-      res.status(400).json({ ok: false, error: message });
+      res.status(500).json({
+        ...getFinaStatus(),
+        error: err instanceof Error ? err.message : 'Error leyendo estado de Fina',
+      });
     }
   });
 
+  const handleFinaSyncRequest = async (req: express.Request, res: express.Response) => {
+    try {
+      const isAuto =
+        req.query.auto === '1' ||
+        req.query.auto === 'true' ||
+        req.body?.auto === true ||
+        req.body?.auto === '1';
+
+      const authHeader = req.headers.authorization || '';
+      const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+      const cronSecret = (process.env.CRON_SECRET || '').trim();
+      if (req.method === 'GET' && !isAuto && cronSecret) {
+        const providedSecret = String(req.query.secret || bearer || '').trim();
+        if (providedSecret !== cronSecret) {
+          return res.status(401).json({ ok: false, error: 'No autorizado (CRON_SECRET inválido).' });
+        }
+      }
+
+      const customEndpoint =
+        typeof req.body?.endpoint === 'string' && req.body.endpoint.trim()
+          ? req.body.endpoint.trim()
+          : undefined;
+      const userJwt = req.method === 'POST' && bearer ? bearer : undefined;
+
+      const result = await syncFinaInventoryIfStale({
+        force: !isAuto,
+        minIntervalSec: 55,
+        customEndpoint,
+        userJwt,
+      });
+      return res.json({ ok: true, ...result });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Error sincronizando con Fina';
+      return res.status(400).json({ ok: false, error: message });
+    }
+  };
+
+  app.get('/api/fina/sync', handleFinaSyncRequest);
+  app.post('/api/fina/sync', handleFinaSyncRequest);
+
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -117,15 +120,17 @@ async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
 
-    // Sincronización automática cada 30 segundos si Fina está configurado
+    // Sincronización automática cada 60 segundos si Fina está configurado
     const triggerAutoSync = async () => {
       const status = getFinaStatus();
-      if (!status.finaConfigured || syncInProgress) return;
+      if (!status.finaConfigured) return;
       try {
-        const res = await runFinaSync();
-        console.log(`[AutoSync 30s] Sincronizados ${res.synced} productos desde Fina.`);
+        const res = await syncFinaInventoryIfStale({ force: false, minIntervalSec: 55 });
+        if (!res.skipped) {
+          console.log(`[AutoSync 60s] Sincronizados ${res.synced} productos desde Fina.`);
+        }
       } catch (err) {
-        console.warn('[AutoSync 30s] Error:', err instanceof Error ? err.message : err);
+        console.warn('[AutoSync 60s] Error:', err instanceof Error ? err.message : err);
       }
     };
 

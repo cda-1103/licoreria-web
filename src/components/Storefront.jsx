@@ -158,16 +158,32 @@ export default function Storefront({ onAdminClick, session }) {
 
     loadStorefront();
 
-    const refreshInterval = setInterval(async () => {
+    const triggerAutoSyncAndRefresh = async () => {
       try {
+        const syncRes = await fetch('/api/fina/sync?auto=1').catch(() => null);
+        if (syncRes?.ok) {
+          const syncJson = await syncRes.json().catch(() => null);
+          if (syncJson?.ok && !syncJson?.skipped) {
+            const { data } = await supabase.from('productos').select('*').order('nombre');
+            if (data) setProducts(deduplicateProducts(data));
+            return;
+          }
+        }
         const { data } = await supabase.from('productos').select('*').order('nombre');
         if (data) setProducts(deduplicateProducts(data));
       } catch {
         // silent background refresh
       }
-    }, 30000);
+    };
 
-    return () => clearInterval(refreshInterval);
+    // En Vercel Serverless, dispara actualización silenciosa si han pasado >= 60s desde la última sync
+    const initialSyncTimer = setTimeout(triggerAutoSyncAndRefresh, 1500);
+    const refreshInterval = setInterval(triggerAutoSyncAndRefresh, 60000);
+
+    return () => {
+      clearTimeout(initialSyncTimer);
+      clearInterval(refreshInterval);
+    };
   }, []);
 
   const categoryNameById = useMemo(() => {

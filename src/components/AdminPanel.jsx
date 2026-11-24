@@ -140,6 +140,7 @@ export default function AdminPanel({ onBack }) {
 
     const intervalId = setInterval(async () => {
       try {
+        await fetch('/api/fina/sync?auto=1').catch(() => null);
         const [finaRes, prodRes] = await Promise.all([
           fetch('/api/fina/status').then((r) => (r.ok ? r.json() : null)).catch(() => null),
           supabase.from('productos').select('*').order('nombre'),
@@ -149,7 +150,7 @@ export default function AdminPanel({ onBack }) {
       } catch {
         // ignore silent poll error
       }
-    }, 30000);
+    }, 60000);
 
     return () => clearInterval(intervalId);
   }, []);
@@ -313,11 +314,31 @@ export default function AdminPanel({ onBack }) {
         headers,
         body: JSON.stringify({ endpoint: finaEndpoint.trim() || undefined }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.ok) {
-        showNotice(data.error || 'No se pudo sincronizar con Fina.', true);
+      const rawText = await res.text();
+      let data = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
+
+      if (!res.ok || !data?.ok) {
+        const snippet = rawText
+          ? rawText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140)
+          : '';
+        const fallbackErr =
+          res.status === 404
+            ? 'Ruta /api/fina/sync no encontrada en el despliegue. Sube la carpeta /api y vercel.json a GitHub/Vercel.'
+            : `Error del servidor (HTTP ${res.status})${snippet ? `: ${snippet}` : ''}`;
+        showNotice(data?.error || fallbackErr, true);
       } else {
         showNotice(`Sincronización completa: ${data.synced} productos desde Fina (${data.source}).`);
+        setFinaStatus((prev) => ({
+          ...prev,
+          lastSyncAt: data.lastSyncAt || new Date().toISOString(),
+          lastSyncCount: data.synced,
+          lastSyncError: null,
+        }));
         const { data: refreshed } = await supabase.from('productos').select('*').order('nombre');
         if (refreshed) setProducts(refreshed);
       }
@@ -676,9 +697,14 @@ export default function AdminPanel({ onBack }) {
                 <h1 className="font-display text-3xl font-semibold">Inventario y Fina POS</h1>
                 <p className="text-xs text-[#5c5850] mt-1">
                   Tenant <span className="font-mono-num">{finaStatus.tenantId}</span> · Auto-sync cada{' '}
-                  {finaStatus.autoSyncIntervalSec || 30}s
+                  {finaStatus.autoSyncIntervalSec || 60}s
                   {finaStatus.lastSyncAt
-                    ? ` · Última sync: ${new Date(finaStatus.lastSyncAt).toLocaleTimeString('es-VE')} (${finaStatus.lastSyncCount ?? 0} prod)`
+                    ? ` · Última sync: ${new Date(finaStatus.lastSyncAt).toLocaleTimeString('es-VE')}${
+                        finaStatus.lastSyncCount != null ? ` (${finaStatus.lastSyncCount} prod)` : ''
+                      }`
+                    : ''}
+                  {finaStatus.missingVars?.length > 0
+                    ? ` · Faltan variables en servidor: ${finaStatus.missingVars.join(', ')}`
                     : ''}
                   {finaStatus.lastSyncError ? ` · Error: ${finaStatus.lastSyncError}` : ''}
                 </p>
