@@ -16,8 +16,20 @@ import {
   ExternalLink,
   Trash2,
   Star,
+  ZoomIn,
+  ZoomOut,
+  RotateCcw,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
+import FramedProductImage from './FramedProductImage';
+import {
+  parseImageFraming,
+  encodeImageFraming,
+  MIN_IMAGE_ZOOM,
+  MAX_IMAGE_ZOOM,
+  MIN_IMAGE_OFFSET_Y,
+  MAX_IMAGE_OFFSET_Y,
+} from '../lib/imageFraming';
 
 const generateFileName = (prefix) => `${prefix}-${Date.now()}.webp`;
 
@@ -68,7 +80,14 @@ export default function AdminPanel({ onBack }) {
     stock: '',
     categoria_id: '',
     imagen_url: '',
+    imagen_zoom: 1,
+    imagen_offset_y: 0,
   });
+
+  // Photo framing / zoom editor modal state
+  const [photoEditor, setPhotoEditor] = useState(null);
+  const [savingPhotoFrame, setSavingPhotoFrame] = useState(false);
+  const [showFrameGuides, setShowFrameGuides] = useState(true);
 
   // Fina sync status
   const [finaStatus, setFinaStatus] = useState({ finaConfigured: false, tenantId: 'bbtiendadelicores' });
@@ -198,17 +217,62 @@ export default function AdminPanel({ onBack }) {
       } = supabase.storage.from('fotos-productos').getPublicUrl(fileName);
 
       if (isNew) {
-        setNewProd((prev) => ({ ...prev, imagen_url: publicUrl }));
+        setNewProd((prev) => ({
+          ...prev,
+          imagen_url: publicUrl,
+          imagen_zoom: 1,
+          imagen_offset_y: 0,
+        }));
       } else {
         await supabase.from('productos').update({ imagen_url: publicUrl }).eq('sku', sku);
         setProducts((prev) => prev.map((p) => (p.sku === sku ? { ...p, imagen_url: publicUrl } : p)));
-        showNotice('Imagen actualizada.');
+        showNotice('Imagen actualizada. Usa el botón de zoom para ajustar su tamaño.');
       }
     } catch (err) {
       showNotice(`Error subiendo imagen: ${err.message}`);
     } finally {
       setUploadingSku(null);
       setIsSavingProd(false);
+    }
+  };
+
+  const openPhotoEditor = (product) => {
+    if (!product?.imagen_url) return;
+    const { zoom, offsetY } = parseImageFraming(product.imagen_url);
+    setPhotoEditor({
+      sku: product.sku,
+      nombre: product.nombre,
+      precio_usd: product.precio_usd,
+      imagen_url: product.imagen_url,
+      zoom,
+      offsetY,
+    });
+  };
+
+  const handleSavePhotoFrame = async () => {
+    if (!photoEditor) return;
+    setSavingPhotoFrame(true);
+    try {
+      const nextUrl = encodeImageFraming(
+        photoEditor.imagen_url,
+        photoEditor.zoom,
+        photoEditor.offsetY
+      );
+      const { error } = await supabase
+        .from('productos')
+        .update({ imagen_url: nextUrl })
+        .eq('sku', photoEditor.sku);
+      if (error) throw error;
+
+      setProducts((prev) =>
+        prev.map((p) => (p.sku === photoEditor.sku ? { ...p, imagen_url: nextUrl } : p))
+      );
+      setPhotoEditor(null);
+      showNotice(`Tamaño de foto guardado (${Math.round(photoEditor.zoom * 100)}%).`);
+    } catch (err) {
+      showNotice(`Error guardando tamaño de foto: ${err.message}`);
+    } finally {
+      setSavingPhotoFrame(false);
     }
   };
 
@@ -273,7 +337,9 @@ export default function AdminPanel({ onBack }) {
         precio_usd: parseFloat(newProd.precio_usd) || 0,
         stock: parseInt(newProd.stock, 10) || 0,
         categoria_id: newProd.categoria_id,
-        imagen_url: newProd.imagen_url || '',
+        imagen_url: newProd.imagen_url
+          ? encodeImageFraming(newProd.imagen_url, newProd.imagen_zoom, newProd.imagen_offset_y)
+          : '',
         precio_bloqueado: false,
         destacado: false,
         activo: true,
@@ -289,6 +355,8 @@ export default function AdminPanel({ onBack }) {
         stock: '',
         categoria_id: '',
         imagen_url: '',
+        imagen_zoom: 1,
+        imagen_offset_y: 0,
       });
       setIsCreateOpen(false);
       showNotice(`Producto ${record.sku} creado.`);
@@ -764,6 +832,8 @@ export default function AdminPanel({ onBack }) {
                 const editedPrice = tempPrices[p.sku];
                 const isModified =
                   editedPrice !== undefined && editedPrice !== Number(p.precio_usd).toFixed(2);
+                const imgFrame = parseImageFraming(p.imagen_url);
+                const zoomPct = Math.round(imgFrame.zoom * 100);
 
                 return (
                   <div
@@ -771,15 +841,26 @@ export default function AdminPanel({ onBack }) {
                     className="p-4 md:p-5 flex flex-col md:flex-row md:items-center gap-4 justify-between"
                   >
                     <div className="flex items-center gap-4 min-w-0">
-                      <div className="relative w-16 h-16 bg-[#f8f6f1] border border-[#e2ddd2] rounded-sm flex items-center justify-center shrink-0 overflow-hidden">
+                      <div className="relative w-16 h-20 bg-[#f8f6f1] border border-[#e2ddd2] rounded-sm p-1 flex items-center justify-center shrink-0 overflow-hidden">
                         {p.imagen_url ? (
-                          <img src={p.imagen_url} alt={p.nombre} className="h-full object-contain mix-blend-multiply" />
+                          <button
+                            type="button"
+                            onClick={() => openPhotoEditor(p)}
+                            title="Ajustar tamaño / zoom de la foto"
+                            className="w-full h-full flex items-center justify-center cursor-pointer"
+                          >
+                            <FramedProductImage
+                              url={p.imagen_url}
+                              alt={p.nombre}
+                              imgClassName="max-h-full max-w-full object-contain mix-blend-multiply"
+                            />
+                          </button>
                         ) : (
                           <ImageIcon className="w-5 h-5 text-[#5c5850]" />
                         )}
                         <label
                           title="Cambiar foto"
-                          className="absolute bottom-0 right-0 p-1 bg-white/90 border-t border-l border-[#e2ddd2] cursor-pointer hover:bg-[#141413] hover:text-white"
+                          className="absolute bottom-0 right-0 p-1 bg-white/90 border-t border-l border-[#e2ddd2] cursor-pointer hover:bg-[#141413] hover:text-white z-10"
                         >
                           <Camera className="w-3 h-3" />
                           <input
@@ -790,7 +871,7 @@ export default function AdminPanel({ onBack }) {
                           />
                         </label>
                         {uploadingSku === p.sku && (
-                          <div className="absolute inset-0 bg-white/80 flex items-center justify-center">
+                          <div className="absolute inset-0 bg-white/80 flex items-center justify-center z-20">
                             <RefreshCw className="w-4 h-4 animate-spin" />
                           </div>
                         )}
@@ -806,7 +887,22 @@ export default function AdminPanel({ onBack }) {
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-3">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      {p.imagen_url && (
+                        <button
+                          type="button"
+                          onClick={() => openPhotoEditor(p)}
+                          title="Ajustar tamaño y encuadre de la foto"
+                          className={`px-2.5 py-1.5 text-[11px] font-semibold rounded-sm border inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                            imgFrame.isCustom
+                              ? 'bg-[#1e3a2f]/10 border-[#1e3a2f] text-[#1e3a2f]'
+                              : 'bg-[#f8f6f1] border-[#e2ddd2] text-[#5c5850] hover:border-[#141413] hover:text-[#141413]'
+                          }`}
+                        >
+                          <ZoomIn className="w-3 h-3" /> Zoom {zoomPct}%
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         onClick={() => toggleProductField(p.sku, 'destacado', p.destacado)}
@@ -1026,10 +1122,16 @@ export default function AdminPanel({ onBack }) {
               </button>
             </div>
 
-            <div className="flex justify-center">
-              <label className="w-28 h-28 bg-[#f8f6f1] border border-dashed border-[#e2ddd2] flex flex-col items-center justify-center cursor-pointer rounded-sm overflow-hidden">
+            <div className="flex flex-col items-center gap-3">
+              <label className="w-28 aspect-[3/4] bg-[#f8f6f1] border border-dashed border-[#e2ddd2] p-2 flex flex-col items-center justify-center cursor-pointer rounded-sm overflow-hidden">
                 {newProd.imagen_url ? (
-                  <img src={newProd.imagen_url} alt="" className="h-full object-contain" />
+                  <FramedProductImage
+                    url={newProd.imagen_url}
+                    alt=""
+                    zoomOverride={newProd.imagen_zoom}
+                    offsetYOverride={newProd.imagen_offset_y}
+                    imgClassName="max-h-full max-w-full object-contain mix-blend-multiply"
+                  />
                 ) : (
                   <>
                     <Camera className="w-5 h-5 text-[#5c5850] mb-1" />
@@ -1043,6 +1145,31 @@ export default function AdminPanel({ onBack }) {
                   onChange={(e) => handleProductUpload(e, newProd.sku || 'nuevo', true)}
                 />
               </label>
+
+              {newProd.imagen_url && (
+                <div className="w-full max-w-xs space-y-1.5 bg-[#f8f6f1] border border-[#e2ddd2] rounded-sm p-3">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-[#5c5850]">
+                    <span>Zoom de foto</span>
+                    <span className="font-mono-num text-[#141413]">
+                      {Math.round(newProd.imagen_zoom * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={Math.round(MIN_IMAGE_ZOOM * 100)}
+                    max={Math.round(MAX_IMAGE_ZOOM * 100)}
+                    step={5}
+                    value={Math.round(newProd.imagen_zoom * 100)}
+                    onChange={(e) =>
+                      setNewProd((prev) => ({
+                        ...prev,
+                        imagen_zoom: Number(e.target.value) / 100,
+                      }))
+                    }
+                    className="w-full accent-[#9a4d1c] cursor-pointer"
+                  />
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-3">
@@ -1248,6 +1375,215 @@ export default function AdminPanel({ onBack }) {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Modal: Photo Zoom & Framing Editor */}
+      {photoEditor && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            className="absolute inset-0 bg-black/50 backdrop-blur-xs"
+            onClick={() => !savingPhotoFrame && setPhotoEditor(null)}
+          />
+          <div className="relative bg-white border border-[#e2ddd2] rounded-sm w-full max-w-2xl p-6 space-y-5 shadow-2xl max-h-[92vh] overflow-y-auto">
+            <div className="flex justify-between items-start gap-4 border-b border-[#efece4] pb-3">
+              <div className="min-w-0">
+                <h2 className="font-display text-2xl font-semibold">Ajustar tamaño de foto</h2>
+                <p className="text-xs text-[#5c5850] truncate mt-0.5">
+                  {photoEditor.nombre} · <span className="font-mono-num">{photoEditor.sku}</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => !savingPhotoFrame && setPhotoEditor(null)}
+                aria-label="Cerrar editor de foto"
+                className="p-1 text-[#5c5850] hover:text-[#141413] cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-start">
+              {/* Live Storefront Card Preview */}
+              <div className="md:col-span-5 flex flex-col items-center">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-[#5c5850] mb-2 self-start">
+                  Vista previa en tienda
+                </p>
+                <div className="w-full max-w-[230px] bg-white border border-[#e2ddd2] rounded-sm overflow-hidden shadow-xs">
+                  <div className="aspect-[3/4] bg-[#f8f6f1] p-4 relative overflow-hidden flex items-center justify-center border-b border-[#efece4]">
+                    <FramedProductImage
+                      url={photoEditor.imagen_url}
+                      alt={photoEditor.nombre}
+                      zoomOverride={photoEditor.zoom}
+                      offsetYOverride={photoEditor.offsetY}
+                      imgClassName="max-h-full max-w-full object-contain mix-blend-multiply"
+                    />
+                    {showFrameGuides && (
+                      <div className="pointer-events-none absolute inset-0">
+                        <div className="absolute top-[10%] inset-x-3 border-t border-dashed border-[#9a4d1c]/60" />
+                        <div className="absolute bottom-[10%] inset-x-3 border-b border-dashed border-[#9a4d1c]/60" />
+                        <div className="absolute inset-y-4 left-1/2 border-l border-dashed border-[#9a4d1c]/25" />
+                        <span className="absolute top-1.5 right-2 text-[9px] font-mono-num uppercase text-[#9a4d1c]/80 bg-[#f8f6f1]/85 px-1">
+                          Altura estándar
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                  <div className="p-3 space-y-1.5 uppercase">
+                    <p className="font-display text-xs font-semibold leading-snug line-clamp-2">
+                      {photoEditor.nombre}
+                    </p>
+                    <p className="font-mono-num text-sm font-bold text-[#141413]">
+                      ${formatPrice(photoEditor.precio_usd)}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {/* Zoom & Vertical Alignment Controls */}
+              <div className="md:col-span-7 space-y-5">
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-semibold">Zoom / Tamaño de botella</label>
+                    <span className="font-mono-num text-sm font-bold text-[#9a4d1c]">
+                      {Math.round(photoEditor.zoom * 100)}%
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPhotoEditor((prev) => ({
+                          ...prev,
+                          zoom: Math.max(MIN_IMAGE_ZOOM, Math.round((prev.zoom - 0.05) * 100) / 100),
+                        }))
+                      }
+                      aria-label="Reducir zoom"
+                      className="p-2 bg-[#f8f6f1] border border-[#e2ddd2] rounded-sm hover:border-[#141413] cursor-pointer"
+                    >
+                      <ZoomOut className="w-4 h-4" />
+                    </button>
+                    <input
+                      type="range"
+                      min={Math.round(MIN_IMAGE_ZOOM * 100)}
+                      max={Math.round(MAX_IMAGE_ZOOM * 100)}
+                      step={1}
+                      value={Math.round(photoEditor.zoom * 100)}
+                      onChange={(e) =>
+                        setPhotoEditor((prev) => ({
+                          ...prev,
+                          zoom: Number(e.target.value) / 100,
+                        }))
+                      }
+                      className="flex-1 accent-[#9a4d1c] cursor-pointer"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPhotoEditor((prev) => ({
+                          ...prev,
+                          zoom: Math.min(MAX_IMAGE_ZOOM, Math.round((prev.zoom + 0.05) * 100) / 100),
+                        }))
+                      }
+                      aria-label="Aumentar zoom"
+                      className="p-2 bg-[#f8f6f1] border border-[#e2ddd2] rounded-sm hover:border-[#141413] cursor-pointer"
+                    >
+                      <ZoomIn className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {[0.75, 0.9, 1, 1.15, 1.3, 1.5, 1.75].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setPhotoEditor((prev) => ({ ...prev, zoom: preset }))}
+                        className={`px-2.5 py-1 text-[11px] font-mono-num font-semibold rounded-sm border cursor-pointer transition-colors ${
+                          Math.abs(photoEditor.zoom - preset) < 0.01
+                            ? 'bg-[#141413] text-white border-[#141413]'
+                            : 'bg-[#f8f6f1] text-[#5c5850] border-[#e2ddd2] hover:border-[#141413]'
+                        }`}
+                      >
+                        {Math.round(preset * 100)}%
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-2 pt-3 border-t border-[#efece4]">
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-semibold">Posición vertical (arriba / abajo)</label>
+                    <span className="font-mono-num text-xs text-[#5c5850]">
+                      {photoEditor.offsetY > 0 ? `+${photoEditor.offsetY}%` : `${photoEditor.offsetY}%`}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={MIN_IMAGE_OFFSET_Y}
+                    max={MAX_IMAGE_OFFSET_Y}
+                    step={1}
+                    value={photoEditor.offsetY}
+                    onChange={(e) =>
+                      setPhotoEditor((prev) => ({
+                        ...prev,
+                        offsetY: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full accent-[#141413] cursor-pointer"
+                  />
+                  <div className="flex justify-between text-[10px] text-[#5c5850]">
+                    <span>Más arriba</span>
+                    <span>Centrado</span>
+                    <span>Más abajo</span>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between pt-3 border-t border-[#efece4] gap-3">
+                  <label className="inline-flex items-center gap-2 text-xs text-[#5c5850] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={showFrameGuides}
+                      onChange={(e) => setShowFrameGuides(e.target.checked)}
+                      className="accent-[#9a4d1c] cursor-pointer"
+                    />
+                    Mostrar guías de altura estándar
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={() => setPhotoEditor((prev) => ({ ...prev, zoom: 1, offsetY: 0 }))}
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-[#5c5850] hover:text-[#141413] cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" /> Restablecer
+                  </button>
+                </div>
+
+                <p className="text-[11px] text-[#5c5850] bg-[#f8f6f1] border border-[#e2ddd2] rounded-sm p-3 leading-relaxed">
+                  Alinea la tapa con la línea punteada superior y la base con la inferior para que todas las botellas se vean del mismo tamaño en tu tienda.
+                </p>
+
+                <div className="flex gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleSavePhotoFrame}
+                    disabled={savingPhotoFrame}
+                    className="flex-1 py-3 bg-[#1e3a2f] text-white text-xs font-semibold rounded-sm hover:bg-[#141413] transition-colors disabled:opacity-60 cursor-pointer"
+                  >
+                    {savingPhotoFrame ? 'Guardando...' : 'Guardar tamaño'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPhotoEditor(null)}
+                    disabled={savingPhotoFrame}
+                    className="px-5 py-3 border border-[#e2ddd2] text-xs font-semibold rounded-sm hover:border-[#141413] cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </div>

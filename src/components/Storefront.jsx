@@ -22,6 +22,7 @@ import { supabase } from '../lib/supabase';
 import { fetchBcvRate } from '../lib/bcvService';
 import { STORE_COORDS, calculateDeliveryZone } from '../lib/delivery';
 import DeliveryMapPicker from './DeliveryMapPicker';
+import FramedProductImage from './FramedProductImage';
 
 const generateFallbackOrderId = () => `local-${Date.now()}`;
 const generateFallbackOrderNum = () => Math.floor(1000 + Math.random() * 9000);
@@ -824,15 +825,15 @@ export default function Storefront({ onAdminClick, session }) {
                     <button
                       type="button"
                       onClick={() => setQuickViewProduct(product)}
-                      className="aspect-[3/4] bg-[#f8f6f1] p-4 relative overflow-hidden flex items-center justify-center border-b border-[#efece4] cursor-pointer text-left w-full"
+                      className="group aspect-[3/4] bg-[#f8f6f1] p-4 relative overflow-hidden flex items-center justify-center border-b border-[#efece4] cursor-pointer text-left w-full"
                     >
                       {product.imagen_url ? (
-                        <img
-                          src={product.imagen_url}
+                        <FramedProductImage
+                          url={product.imagen_url}
                           alt={product.nombre}
                           loading="lazy"
-                          referrerPolicy="no-referrer"
-                          className="h-full w-auto object-contain mix-blend-multiply transition-transform duration-300 hover:scale-105"
+                          hoverZoom
+                          imgClassName="max-h-full max-w-full object-contain"
                         />
                       ) : (
                         <ProductBottleFallback title={product.nombre} />
@@ -1012,13 +1013,15 @@ export default function Storefront({ onAdminClick, session }) {
               <X className="w-4 h-4" />
             </button>
 
-            <div className="bg-[#f8f6f1] p-6 flex items-center justify-center min-h-[240px]">
+            <div className="bg-[#f8f6f1] p-6 flex items-center justify-center aspect-[3/4] sm:aspect-auto sm:min-h-[300px] overflow-hidden">
               {quickViewProduct.imagen_url ? (
-                <img
-                  src={quickViewProduct.imagen_url}
-                  alt={quickViewProduct.nombre}
-                  className="max-h-64 w-auto object-contain mix-blend-multiply"
-                />
+                <div className="w-full h-64 sm:h-72 flex items-center justify-center">
+                  <FramedProductImage
+                    url={quickViewProduct.imagen_url}
+                    alt={quickViewProduct.nombre}
+                    imgClassName="max-h-full max-w-full object-contain mix-blend-multiply"
+                  />
+                </div>
               ) : (
                 <ProductBottleFallback title={quickViewProduct.nombre} />
               )}
@@ -1113,12 +1116,12 @@ export default function Storefront({ onAdminClick, session }) {
                         key={item.sku}
                         className="flex gap-3.5 items-center pb-4 border-b border-[#efece4]"
                       >
-                        <div className="w-16 h-20 bg-[#f8f6f1] border border-[#e2ddd2] rounded-sm p-1.5 flex items-center justify-center shrink-0">
+                        <div className="w-16 h-20 bg-[#f8f6f1] border border-[#e2ddd2] rounded-sm p-1.5 flex items-center justify-center shrink-0 overflow-hidden">
                           {item.imagen_url ? (
-                            <img
-                              src={item.imagen_url}
+                            <FramedProductImage
+                              url={item.imagen_url}
                               alt={item.nombre}
-                              className="h-full object-contain mix-blend-multiply"
+                              imgClassName="max-h-full max-w-full object-contain mix-blend-multiply"
                             />
                           ) : (
                             <Package className="w-5 h-5 text-[#5c5850]" />

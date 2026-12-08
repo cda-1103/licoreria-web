@@ -64,3 +64,13 @@
   font-family: "Plus Jakarta Sans", sans-serif;
   z-index: 10;
 }
+
+.framed-product-img {
+  transform: translateY(var(--img-y, 0%)) scale(var(--img-zoom, 1));
+  transform-origin: center center;
+  mix-blend-mode: multiply;
+}
+
+.group:hover .framed-product-img-hover {
+  transform: translateY(var(--img-y, 0%)) scale(calc(var(--img-zoom, 1) * 1.05));
+}
