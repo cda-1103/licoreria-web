@@ -19,6 +19,8 @@ import {
   ZoomIn,
   ZoomOut,
   RotateCcw,
+  Layers,
+  Pencil,
 } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import FramedProductImage from './FramedProductImage';
@@ -30,6 +32,16 @@ import {
   MIN_IMAGE_OFFSET_Y,
   MAX_IMAGE_OFFSET_Y,
 } from '../lib/imageFraming';
+import {
+  PACK_PRESETS,
+  parsePackMeta,
+  encodePackMeta,
+  isPackProduct,
+  calculatePackStock,
+  buildPackSku,
+  findBaseProductForPack,
+  resolveEffectivePackStocks,
+} from '../../shared/packRules';
 
 const generateFileName = (prefix) => `${prefix}-${Date.now()}.webp`;
 
@@ -88,6 +100,13 @@ export default function AdminPanel({ onBack }) {
   const [photoEditor, setPhotoEditor] = useState(null);
   const [savingPhotoFrame, setSavingPhotoFrame] = useState(false);
   const [showFrameGuides, setShowFrameGuides] = useState(true);
+
+  // Linked packs (Cajas / Six Packs) state
+  const [onlyPacksFilter, setOnlyPacksFilter] = useState(false);
+  const [packModal, setPackModal] = useState(null);
+  const [packBaseSearch, setPackBaseSearch] = useState('');
+  const [savingPack, setSavingPack] = useState(false);
+  const [uploadingPackPhoto, setUploadingPackPhoto] = useState(false);
 
   // Fina sync status
   const [finaStatus, setFinaStatus] = useState({ finaConfigured: false, tenantId: 'bbtiendadelicores' });
@@ -367,6 +386,194 @@ export default function AdminPanel({ onBack }) {
     }
   };
 
+  const suggestPackName = (presetKey, units, baseName) => {
+    if (!baseName) return '';
+    const presetObj = PACK_PRESETS.find((pr) => pr.key === presetKey);
+    if (presetObj && presetKey !== 'custom') {
+      return `${presetObj.namePrefix}${baseName.toUpperCase()}`;
+    }
+    return `PACK ${units} UNDS - ${baseName.toUpperCase()}`;
+  };
+
+  const openCreatePackModal = () => {
+    setPackBaseSearch('');
+    setPackModal({
+      editingSku: null,
+      preset: 'caja_lata',
+      units: 24,
+      base_sku: '',
+      base_name: '',
+      nombre: '',
+      nameManuallyEdited: false,
+      categoria_id: '',
+      precio_usd: '',
+      imagen_url: '',
+      imagen_zoom: 1,
+      imagen_offset_y: 0,
+    });
+  };
+
+  const openEditPackModal = (product) => {
+    const meta = parsePackMeta(product.descripcion);
+    if (!meta) return;
+    const baseProd = findBaseProductForPack(meta, products);
+    const frame = parseImageFraming(product.imagen_url);
+    setPackBaseSearch('');
+    setPackModal({
+      editingSku: product.sku,
+      preset: meta.preset || 'custom',
+      units: meta.units,
+      base_sku: baseProd?.sku || meta.base_sku,
+      base_name: baseProd?.nombre || meta.base_name,
+      nombre: product.nombre,
+      nameManuallyEdited: true,
+      categoria_id: product.categoria_id || baseProd?.categoria_id || '',
+      precio_usd: Number(product.precio_usd || 0).toFixed(2),
+      imagen_url: frame.src || '',
+      imagen_zoom: frame.zoom,
+      imagen_offset_y: frame.offsetY,
+    });
+  };
+
+  const handlePackPhotoUpload = async (e) => {
+    const rawFile = e.target.files?.[0];
+    if (!rawFile || !packModal) return;
+    setUploadingPackPhoto(true);
+    try {
+      const compressedBlob = await compressImage(rawFile);
+      const fileName = generateFileName(packModal.editingSku || 'pack');
+      const { error: storageError } = await supabase.storage
+        .from('fotos-productos')
+        .upload(fileName, compressedBlob, { contentType: 'image/webp' });
+      if (storageError) throw storageError;
+
+      const {
+        data: { publicUrl },
+      } = supabase.storage.from('fotos-productos').getPublicUrl(fileName);
+      setPackModal((prev) =>
+        prev ? { ...prev, imagen_url: publicUrl, imagen_zoom: 1, imagen_offset_y: 0 } : prev
+      );
+    } catch (err) {
+      showNotice(`Error subiendo foto del pack: ${err.message}`);
+    } finally {
+      setUploadingPackPhoto(false);
+    }
+  };
+
+  const handleSavePack = async (e) => {
+    e.preventDefault();
+    if (!packModal) return;
+
+    const units = Math.max(2, Math.floor(Number(packModal.units) || 0));
+    const baseProd = products.find(
+      (p) => !isPackProduct(p) && String(p.sku || '') === String(packModal.base_sku || '')
+    );
+    if (!baseProd) {
+      showNotice('Selecciona el producto base de Fina para calcular el stock automáticamente.');
+      return;
+    }
+
+    const price = parseFloat(packModal.precio_usd);
+    if (Number.isNaN(price) || price <= 0) {
+      showNotice('Ingresa un precio válido en USD para este pack.');
+      return;
+    }
+
+    const finalName = packModal.nombre.trim() || suggestPackName(packModal.preset, units, baseProd.nombre);
+    const computedStock = calculatePackStock(baseProd.stock, units);
+    const encodedDesc = encodePackMeta({
+      base_sku: baseProd.sku,
+      base_name: baseProd.nombre,
+      units,
+      preset: packModal.preset,
+    });
+    const finalImageUrl = packModal.imagen_url
+      ? encodeImageFraming(packModal.imagen_url, packModal.imagen_zoom, packModal.imagen_offset_y)
+      : '';
+    const categoryId = packModal.categoria_id || baseProd.categoria_id || null;
+
+    setSavingPack(true);
+    try {
+      if (packModal.editingSku) {
+        const updates = {
+          nombre: finalName,
+          descripcion: encodedDesc,
+          precio_usd: price,
+          precio_bloqueado: true,
+          stock: computedStock,
+          categoria_id: categoryId,
+          imagen_url: finalImageUrl || null,
+          activo: true,
+        };
+        const { error } = await supabase
+          .from('productos')
+          .update(updates)
+          .eq('sku', packModal.editingSku);
+        if (error) throw error;
+
+        setProducts((prev) =>
+          prev
+            .map((p) => (p.sku === packModal.editingSku ? { ...p, ...updates } : p))
+            .sort((a, b) => a.nombre.localeCompare(b.nombre))
+        );
+        showNotice(
+          `Pack "${finalName}" actualizado (${baseProd.stock} unds ÷ ${units} = ${computedStock} disp.).`
+        );
+      } else {
+        const existingSkus = new Set(products.map((p) => String(p.sku || '').toLowerCase()));
+        let candidateSku = buildPackSku(baseProd.sku, units);
+        let suffix = 2;
+        while (existingSkus.has(candidateSku.toLowerCase())) {
+          candidateSku = `${buildPackSku(baseProd.sku, units)}-${suffix}`;
+          suffix += 1;
+        }
+
+        const record = {
+          sku: candidateSku,
+          nombre: finalName,
+          descripcion: encodedDesc,
+          precio_usd: price,
+          precio_bloqueado: true,
+          stock: computedStock,
+          categoria_id: categoryId,
+          imagen_url: finalImageUrl || null,
+          destacado: false,
+          activo: true,
+        };
+        const { error } = await supabase.from('productos').insert([record]);
+        if (error) throw error;
+
+        setProducts((prev) => [...prev, record].sort((a, b) => a.nombre.localeCompare(b.nombre)));
+        showNotice(
+          `Pack "${finalName}" creado (${baseProd.stock} unds ÷ ${units} = ${computedStock} disp.).`
+        );
+      }
+      setPackModal(null);
+    } catch (err) {
+      showNotice(`Error guardando pack: ${err.message}`);
+    } finally {
+      setSavingPack(false);
+    }
+  };
+
+  const handleDeletePack = async (product) => {
+    try {
+      const { error } = await supabase.from('productos').delete().eq('sku', product.sku);
+      if (error) {
+        // Si tiene historial en pedidos, desactivar en lugar de borrar
+        const { error: softErr } = await supabase
+          .from('productos')
+          .update({ activo: false, stock: 0 })
+          .eq('sku', product.sku);
+        if (softErr) throw softErr;
+      }
+      setProducts((prev) => prev.filter((p) => p.sku !== product.sku));
+      showNotice(`Pack "${product.nombre}" eliminado.`);
+    } catch (err) {
+      showNotice(`Error eliminando pack: ${err.message}`);
+    }
+  };
+
   const handleFinaSync = async () => {
     setSyncingFina(true);
     try {
@@ -400,7 +607,11 @@ export default function AdminPanel({ onBack }) {
             : `Error del servidor (HTTP ${res.status})${snippet ? `: ${snippet}` : ''}`;
         showNotice(data?.error || fallbackErr, true);
       } else {
-        showNotice(`Sincronización completa: ${data.synced} productos desde Fina (${data.source}).`);
+        const packMsg =
+          data.totalPacks > 0 ? ` · ${data.totalPacks} packs recalculados` : '';
+        showNotice(
+          `Sincronización completa: ${data.synced} productos desde Fina${packMsg}.`
+        );
         setFinaStatus((prev) => ({
           ...prev,
           lastSyncAt: data.lastSyncAt || new Date().toISOString(),
@@ -501,16 +712,67 @@ export default function AdminPanel({ onBack }) {
     showNotice(`Configuración "${clave}" guardada.`);
   };
 
+  const activeEffectiveProducts = useMemo(
+    () => resolveEffectivePackStocks(products.filter((p) => p.activo !== false)),
+    [products]
+  );
+
+  const packCount = useMemo(
+    () => activeEffectiveProducts.filter((p) => isPackProduct(p)).length,
+    [activeEffectiveProducts]
+  );
+
+  const baseProductCandidates = useMemo(() => {
+    const q = packBaseSearch.trim().toLowerCase();
+    const beerCatIds = new Set(
+      categories
+        .filter((c) => /cervez/i.test(c.nombre || ''))
+        .map((c) => c.id)
+    );
+    return activeEffectiveProducts
+      .filter((p) => !isPackProduct(p))
+      .filter((p) => {
+        if (!q) return true;
+        return (
+          (p.nombre || '').toLowerCase().includes(q) ||
+          (p.sku || '').toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        const aBeer =
+          beerCatIds.has(a.categoria_id) || /cervez|polar|zulia|solera|regional|light|pilsen|lata|rt\b/i.test(a.nombre || '')
+            ? 1
+            : 0;
+        const bBeer =
+          beerCatIds.has(b.categoria_id) || /cervez|polar|zulia|solera|regional|light|pilsen|lata|rt\b/i.test(b.nombre || '')
+            ? 1
+            : 0;
+        if (bBeer !== aBeer) return bBeer - aBeer;
+        return Number(b.stock || 0) - Number(a.stock || 0);
+      });
+  }, [activeEffectiveProducts, categories, packBaseSearch]);
+
+  const selectedPackBaseSku = packModal?.base_sku || '';
+  const selectedPackBaseProduct = useMemo(() => {
+    if (!selectedPackBaseSku) return null;
+    return (
+      activeEffectiveProducts.find(
+        (p) => !isPackProduct(p) && String(p.sku || '') === String(selectedPackBaseSku)
+      ) || null
+    );
+  }, [activeEffectiveProducts, selectedPackBaseSku]);
+
   const filteredProducts = useMemo(
     () =>
-      products.filter((p) => {
+      activeEffectiveProducts.filter((p) => {
+        if (onlyPacksFilter && !isPackProduct(p)) return false;
         const q = search.toLowerCase();
         const mSearch =
           p.nombre.toLowerCase().includes(q) || (p.sku || '').toLowerCase().includes(q);
         const mCat = selectedCat === 'Todas' || p.categoria_id === selectedCat;
         return mSearch && mCat;
       }),
-    [products, search, selectedCat]
+    [activeEffectiveProducts, search, selectedCat, onlyPacksFilter]
   );
 
   const filteredOrders = useMemo(
@@ -795,6 +1057,13 @@ export default function AdminPanel({ onBack }) {
                 </button>
                 <button
                   type="button"
+                  onClick={openCreatePackModal}
+                  className="px-4 py-2.5 bg-[#1e3a2f] text-white text-xs font-semibold rounded-sm hover:bg-[#141413] transition-colors inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Layers className="w-4 h-4" /> Cajas y Six Packs
+                </button>
+                <button
+                  type="button"
                   onClick={() => setIsCreateOpen(true)}
                   className="px-4 py-2.5 bg-[#141413] text-white text-xs font-semibold rounded-sm hover:bg-[#9a4d1c] transition-colors inline-flex items-center gap-1.5 cursor-pointer"
                 >
@@ -813,6 +1082,17 @@ export default function AdminPanel({ onBack }) {
                   className="w-full pl-9 pr-4 py-2.5 text-sm bg-white border border-[#e2ddd2] rounded-sm outline-none focus:border-[#141413]"
                 />
               </div>
+              <button
+                type="button"
+                onClick={() => setOnlyPacksFilter((prev) => !prev)}
+                className={`px-3.5 py-2.5 text-xs font-semibold rounded-sm border inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap ${
+                  onlyPacksFilter
+                    ? 'bg-[#1e3a2f] text-white border-[#1e3a2f]'
+                    : 'bg-white text-[#141413] border-[#e2ddd2] hover:border-[#141413]'
+                }`}
+              >
+                <Layers className="w-3.5 h-3.5" /> Solo Packs ({packCount})
+              </button>
               <select
                 value={selectedCat}
                 onChange={(e) => setSelectedCat(e.target.value)}
@@ -834,6 +1114,10 @@ export default function AdminPanel({ onBack }) {
                   editedPrice !== undefined && editedPrice !== Number(p.precio_usd).toFixed(2);
                 const imgFrame = parseImageFraming(p.imagen_url);
                 const zoomPct = Math.round(imgFrame.zoom * 100);
+                const packMeta = parsePackMeta(p.descripcion);
+                const baseForPack = packMeta
+                  ? findBaseProductForPack(packMeta, activeEffectiveProducts)
+                  : null;
 
                 return (
                   <div
@@ -878,16 +1162,53 @@ export default function AdminPanel({ onBack }) {
                       </div>
 
                       <div className="min-w-0">
-                        <div className="flex items-center gap-2 text-[11px] font-mono-num text-[#5c5850]">
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono-num text-[#5c5850]">
                           <span>{p.sku}</span>
                           <span aria-hidden="true">·</span>
                           <span>Stock: {p.stock}</span>
+                          {packMeta && (
+                            <span className="px-1.5 py-0.5 text-[10px] font-sans font-semibold bg-[#1e3a2f]/10 text-[#1e3a2f] border border-[#1e3a2f]/30 rounded-sm">
+                              PACK · {packMeta.units} UNDS
+                            </span>
+                          )}
                         </div>
                         <h3 className="font-display text-base font-semibold truncate">{p.nombre}</h3>
+                        {packMeta && (
+                          <p className="text-[11px] text-[#5c5850] truncate mt-0.5">
+                            Auto desde:{' '}
+                            <span className="font-medium text-[#141413]">
+                              {baseForPack?.nombre || packMeta.base_name}
+                            </span>{' '}
+                            {baseForPack
+                              ? `(${baseForPack.stock} unds ÷ ${packMeta.units} = ${p.stock} disp.)`
+                              : '(producto base sin stock en Fina)'}
+                          </p>
+                        )}
                       </div>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2.5">
+                      {packMeta && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => openEditPackModal(p)}
+                            title="Editar configuración del pack"
+                            className="px-2.5 py-1.5 text-[11px] font-semibold rounded-sm border bg-[#f8f6f1] border-[#e2ddd2] text-[#141413] hover:border-[#141413] inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Pencil className="w-3 h-3" /> Editar pack
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeletePack(p)}
+                            title="Eliminar pack"
+                            className="p-1.5 text-red-700 bg-red-50 border border-red-200 hover:bg-red-700 hover:text-white rounded-sm cursor-pointer transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </>
+                      )}
+
                       {p.imagen_url && (
                         <button
                           type="button"
@@ -915,17 +1236,23 @@ export default function AdminPanel({ onBack }) {
                         <Star className="w-3 h-3" /> {p.destacado ? 'Destacado' : 'Normal'}
                       </button>
 
-                      <button
-                        type="button"
-                        onClick={() => toggleProductField(p.sku, 'precio_bloqueado', p.precio_bloqueado)}
-                        className={`px-2.5 py-1.5 text-[11px] font-semibold rounded-sm border cursor-pointer ${
-                          p.precio_bloqueado
-                            ? 'bg-[#141413] text-white border-[#141413]'
-                            : 'bg-[#f8f6f1] text-[#5c5850] border-[#e2ddd2]'
-                        }`}
-                      >
-                        {p.precio_bloqueado ? 'Precio Manual' : 'Auto Fina'}
-                      </button>
+                      {packMeta ? (
+                        <span className="px-2.5 py-1.5 text-[11px] font-semibold rounded-sm border bg-[#141413] text-white border-[#141413]">
+                          Precio Admin
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => toggleProductField(p.sku, 'precio_bloqueado', p.precio_bloqueado)}
+                          className={`px-2.5 py-1.5 text-[11px] font-semibold rounded-sm border cursor-pointer ${
+                            p.precio_bloqueado
+                              ? 'bg-[#141413] text-white border-[#141413]'
+                              : 'bg-[#f8f6f1] text-[#5c5850] border-[#e2ddd2]'
+                          }`}
+                        >
+                          {p.precio_bloqueado ? 'Precio Manual' : 'Auto Fina'}
+                        </button>
+                      )}
 
                       <div className="flex items-center gap-1.5">
                         <span className="text-xs text-[#5c5850]">$</span>
@@ -1584,6 +1911,320 @@ export default function AdminPanel({ onBack }) {
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Modal: Create / Edit Linked Box or Six Pack */}
+      {packModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            className="absolute inset-0 bg-black/50 backdrop-blur-xs"
+            onClick={() => !savingPack && setPackModal(null)}
+          />
+          <form
+            onSubmit={handleSavePack}
+            className="relative bg-white border border-[#e2ddd2] rounded-sm w-full max-w-2xl p-6 space-y-5 shadow-2xl max-h-[92vh] overflow-y-auto"
+          >
+            <div className="flex justify-between items-start gap-4 border-b border-[#efece4] pb-3">
+              <div>
+                <h2 className="font-display text-2xl font-semibold">
+                  {packModal.editingSku ? 'Editar Caja o Six Pack' : 'Crear Caja o Six Pack'}
+                </h2>
+                <p className="text-xs text-[#5c5850] mt-0.5">
+                  El stock se calcula automáticamente desde las unidades sincronizadas de Fina (sin consumo extra).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => !savingPack && setPackModal(null)}
+                className="p-1 text-[#5c5850] hover:text-[#141413] cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Step 1: Presentation Presets */}
+            <div className="space-y-2">
+              <label className="block text-xs font-semibold">1. Tipo de presentación</label>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {PACK_PRESETS.map((preset) => {
+                  const active = packModal.preset === preset.key;
+                  return (
+                    <button
+                      key={preset.key}
+                      type="button"
+                      onClick={() =>
+                        setPackModal((prev) => {
+                          if (!prev) return prev;
+                          const nextUnits = preset.key === 'custom' ? prev.units : preset.units;
+                          return {
+                            ...prev,
+                            preset: preset.key,
+                            units: nextUnits,
+                            nombre: prev.nameManuallyEdited
+                              ? prev.nombre
+                              : suggestPackName(preset.key, nextUnits, prev.base_name),
+                          };
+                        })
+                      }
+                      className={`p-2.5 rounded-sm border text-left transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-[#1e3a2f] text-white border-[#1e3a2f]'
+                          : 'bg-[#f8f6f1] text-[#141413] border-[#e2ddd2] hover:border-[#141413]'
+                      }`}
+                    >
+                      <p className="text-xs font-semibold leading-tight">{preset.shortLabel}</p>
+                      <p className={`text-[11px] font-mono-num mt-0.5 ${active ? 'text-stone-200' : 'text-[#5c5850]'}`}>
+                        {preset.key === 'custom' ? 'A medida' : `${preset.units} unds`}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {packModal.preset === 'custom' && (
+                <div className="pt-1 flex items-center gap-3">
+                  <label className="text-xs font-semibold text-[#5c5850]">Unidades por pack:</label>
+                  <input
+                    type="number"
+                    min={2}
+                    max={200}
+                    required
+                    value={packModal.units}
+                    onChange={(e) => {
+                      const val = Math.max(2, parseInt(e.target.value, 10) || 2);
+                      setPackModal((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              units: val,
+                              nombre: prev.nameManuallyEdited
+                                ? prev.nombre
+                                : suggestPackName(prev.preset, val, prev.base_name),
+                            }
+                          : prev
+                      );
+                    }}
+                    className="w-24 px-3 py-1.5 text-sm font-mono-num bg-[#f8f6f1] border border-[#e2ddd2] rounded-sm"
+                  />
+                </div>
+              )}
+            </div>
+
+            {/* Step 2: Base Product Selector */}
+            <div className="space-y-2">
+              <label className="block text-xs font-semibold">
+                2. Producto individual base (sincronizado de Fina) *
+              </label>
+              <div className="relative">
+                <Search className="w-4 h-4 text-[#5c5850] absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={packBaseSearch}
+                  onChange={(e) => setPackBaseSearch(e.target.value)}
+                  placeholder="Buscar cerveza (ej. Polar, Zulia, Solera, Regional, Lata, RT)..."
+                  className="w-full pl-9 pr-3 py-2 text-sm bg-[#f8f6f1] border border-[#e2ddd2] rounded-sm outline-none focus:border-[#141413]"
+                />
+              </div>
+
+              <div className="max-h-44 overflow-y-auto border border-[#e2ddd2] rounded-sm divide-y divide-[#efece4] bg-white">
+                {baseProductCandidates.slice(0, 40).map((cand) => {
+                  const isSelected = String(cand.sku) === String(packModal.base_sku);
+                  const previewPacks = calculatePackStock(cand.stock, packModal.units);
+                  return (
+                    <button
+                      key={cand.sku}
+                      type="button"
+                      onClick={() =>
+                        setPackModal((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                base_sku: cand.sku,
+                                base_name: cand.nombre,
+                                categoria_id: prev.categoria_id || cand.categoria_id || '',
+                                nombre: prev.nameManuallyEdited
+                                  ? prev.nombre
+                                  : suggestPackName(prev.preset, prev.units, cand.nombre),
+                              }
+                            : prev
+                        )
+                      }
+                      className={`w-full px-3 py-2 text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
+                        isSelected ? 'bg-[#1e3a2f]/10' : 'hover:bg-[#f8f6f1]'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold truncate text-[#141413]">{cand.nombre}</p>
+                        <p className="text-[11px] font-mono-num text-[#5c5850]">
+                          Stock: {cand.stock} unds · Unitario: ${formatPrice(cand.precio_usd)}
+                        </p>
+                      </div>
+                      <span
+                        className={`text-[11px] font-mono-num font-semibold px-2 py-0.5 rounded-sm shrink-0 ${
+                          previewPacks > 0
+                            ? 'bg-[#1e3a2f]/15 text-[#1e3a2f]'
+                            : 'bg-[#efece4] text-[#5c5850]'
+                        }`}
+                      >
+                        {previewPacks} disp.
+                      </span>
+                    </button>
+                  );
+                })}
+                {baseProductCandidates.length === 0 && (
+                  <p className="p-4 text-xs text-center text-[#5c5850]">
+                    No se encontraron productos base con esa búsqueda.
+                  </p>
+                )}
+              </div>
+
+              {selectedPackBaseProduct && (
+                <div className="p-3 bg-[#f8f6f1] border border-[#e2ddd2] rounded-sm flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div>
+                    <span className="text-[#5c5850]">Cálculo automático: </span>
+                    <span className="font-mono-num font-bold text-[#141413]">
+                      {selectedPackBaseProduct.stock} unds ÷ {packModal.units} ={' '}
+                      {calculatePackStock(selectedPackBaseProduct.stock, packModal.units)} disponibles
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-[#5c5850] font-mono-num">
+                    Ref. unitario × {packModal.units}: $
+                    {formatPrice(Number(selectedPackBaseProduct.precio_usd || 0) * packModal.units)}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Step 3: Name, Category, Price & Optional Photo */}
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-start pt-1">
+              <div className="sm:col-span-4 flex flex-col items-center gap-2">
+                <label className="w-28 aspect-[3/4] bg-[#f8f6f1] border border-dashed border-[#e2ddd2] p-2 flex flex-col items-center justify-center cursor-pointer rounded-sm overflow-hidden relative">
+                  {packModal.imagen_url ? (
+                    <FramedProductImage
+                      url={packModal.imagen_url}
+                      alt=""
+                      zoomOverride={packModal.imagen_zoom}
+                      offsetYOverride={packModal.imagen_offset_y}
+                      imgClassName="max-h-full max-w-full object-contain"
+                    />
+                  ) : (
+                    <>
+                      <Camera className="w-5 h-5 text-[#5c5850] mb-1" />
+                      <span className="text-[11px] text-[#5c5850] text-center">Foto del pack</span>
+                    </>
+                  )}
+                  {uploadingPackPhoto && (
+                    <div className="absolute inset-0 bg-white/80 flex items-center justify-center">
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                    </div>
+                  )}
+                  <input
+                    type="file"
+                    className="hidden"
+                    accept="image/*"
+                    onChange={handlePackPhotoUpload}
+                  />
+                </label>
+                {packModal.imagen_url && (
+                  <div className="w-full space-y-1">
+                    <div className="flex justify-between text-[10px] font-mono-num text-[#5c5850]">
+                      <span>Zoom</span>
+                      <span>{Math.round(packModal.imagen_zoom * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={Math.round(MIN_IMAGE_ZOOM * 100)}
+                      max={Math.round(MAX_IMAGE_ZOOM * 100)}
+                      step={5}
+                      value={Math.round(packModal.imagen_zoom * 100)}
+                      onChange={(e) =>
+                        setPackModal((prev) =>
+                          prev ? { ...prev, imagen_zoom: Number(e.target.value) / 100 } : prev
+                        )
+                      }
+                      className="w-full accent-[#9a4d1c] cursor-pointer"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="sm:col-span-8 grid grid-cols-2 gap-3">
+                <div className="col-span-2">
+                  <label className="block text-xs font-semibold mb-1">Nombre visible en tienda *</label>
+                  <input
+                    required
+                    value={packModal.nombre}
+                    onChange={(e) =>
+                      setPackModal((prev) =>
+                        prev ? { ...prev, nombre: e.target.value, nameManuallyEdited: true } : prev
+                      )
+                    }
+                    placeholder="Ej. CAJA LATA 24 UNDS - POLAR PILSEN"
+                    className="w-full px-3 py-2 text-sm bg-[#f8f6f1] border border-[#e2ddd2] rounded-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Precio USD (Admin) *</label>
+                  <input
+                    required
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    value={packModal.precio_usd}
+                    onChange={(e) =>
+                      setPackModal((prev) => (prev ? { ...prev, precio_usd: e.target.value } : prev))
+                    }
+                    placeholder="Ej. 24.00"
+                    className="w-full px-3 py-2 text-sm font-mono-num bg-[#f8f6f1] border border-[#e2ddd2] rounded-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Categoría</label>
+                  <select
+                    value={packModal.categoria_id}
+                    onChange={(e) =>
+                      setPackModal((prev) =>
+                        prev ? { ...prev, categoria_id: e.target.value } : prev
+                      )
+                    }
+                    className="w-full px-3 py-2 text-sm bg-[#f8f6f1] border border-[#e2ddd2] rounded-sm"
+                  >
+                    <option value="">Heredar del producto base</option>
+                    {categories.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.nombre}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex gap-3 pt-2 border-t border-[#efece4]">
+              <button
+                type="submit"
+                disabled={savingPack || !packModal.base_sku}
+                className="flex-1 py-3 bg-[#1e3a2f] text-white text-xs font-semibold rounded-sm hover:bg-[#141413] transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                {savingPack
+                  ? 'Guardando...'
+                  : packModal.editingSku
+                  ? 'Guardar cambios del pack'
+                  : 'Crear Caja / Six Pack'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPackModal(null)}
+                disabled={savingPack}
+                className="px-5 py-3 border border-[#e2ddd2] text-xs font-semibold rounded-sm cursor-pointer"
+              >
+                Cancelar
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

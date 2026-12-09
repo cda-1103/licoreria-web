@@ -1,3 +1,5 @@
+import { parsePackMeta, isPackProduct, calculatePackStock } from '../shared/packRules.js';
+
 const FINA_API_BASE = 'https://api.finapartner.com';
 const TIMEZONE = 'America/Caracas';
 const BROWSER_USER_AGENT =
@@ -578,8 +580,18 @@ export async function syncFinaInventory(customEndpoint, userJwt) {
     if (hasServiceRole || userJwt) {
       await cleanupDuplicateAndStaleRest(url, key, authBearer, normalized).catch(() => {});
     }
+    const packStats = await recalculatePackStocksInSupabase(url, key, authBearer, normalized).catch(
+      () => ({ totalPacks: 0, updatedPacks: 0 })
+    );
+    if (packStats.totalPacks > 0) {
+      probeLog.push(
+        `Packs/Cajas recalculados: ${packStats.updatedPacks} actualizados de ${packStats.totalPacks}`
+      );
+    }
     return {
       synced: normalized.length,
+      packsUpdated: packStats.updatedPacks,
+      totalPacks: packStats.totalPacks,
       source: '/api/pos/sales-channel/products + /api/inventory',
       probe: probeLog,
     };
@@ -591,9 +603,19 @@ export async function syncFinaInventory(customEndpoint, userJwt) {
   }
 
   await upsertProductsDirectRest(url, key, authBearer, normalized);
+  const packStats = await recalculatePackStocksInSupabase(url, key, authBearer, normalized).catch(
+    () => ({ totalPacks: 0, updatedPacks: 0 })
+  );
+  if (packStats.totalPacks > 0) {
+    probeLog.push(
+      `Packs/Cajas recalculados: ${packStats.updatedPacks} actualizados de ${packStats.totalPacks}`
+    );
+  }
 
   return {
     synced: normalized.length,
+    packsUpdated: packStats.updatedPacks,
+    totalPacks: packStats.totalPacks,
     source: '/api/pos/sales-channel/products + /api/inventory (REST)',
     probe: probeLog,
   };
@@ -618,7 +640,7 @@ async function cleanupDuplicateAndStaleRest(url, key, authBearer, items) {
   };
 
   const res = await fetch(
-    `${url}/rest/v1/productos?select=id,sku,nombre,stock,precio_usd,precio_bloqueado,imagen_url,destacado,activo,ultima_sincronizacion&limit=10000`,
+    `${url}/rest/v1/productos?select=id,sku,nombre,descripcion,stock,precio_usd,precio_bloqueado,imagen_url,destacado,activo,ultima_sincronizacion&limit=10000`,
     { headers }
   );
   if (!res.ok) return;
@@ -628,6 +650,7 @@ async function cleanupDuplicateAndStaleRest(url, key, authBearer, items) {
   const byName = new Map();
 
   for (const row of existing) {
+    if (isPackProduct(row)) continue;
     const k = String(row.nombre || '').trim().toLowerCase();
     if (!k) continue;
     const arr = byName.get(k) || [];
@@ -682,6 +705,7 @@ async function cleanupDuplicateAndStaleRest(url, key, authBearer, items) {
   if (items.length >= 50) {
     const staleIds = existing
       .filter((row) => {
+        if (isPackProduct(row)) return false;
         const skuLower = String(row.sku || '').trim().toLowerCase();
         const looksLikeFina = /^[0-9a-f]{24}$/i.test(skuLower) || Boolean(row.ultima_sincronizacion);
         return looksLikeFina && !canonicalSkuSet.has(skuLower) && (row.activo !== false || Number(row.stock || 0) > 0);
@@ -698,6 +722,73 @@ async function cleanupDuplicateAndStaleRest(url, key, authBearer, items) {
       });
     }
   }
+}
+
+async function recalculatePackStocksInSupabase(url, key, authBearer, items) {
+  const headers = {
+    apikey: key,
+    Authorization: `Bearer ${authBearer}`,
+    'Content-Type': 'application/json',
+  };
+
+  const res = await fetch(
+    `${url}/rest/v1/productos?descripcion=like.*BBT_PACK*&select=id,sku,nombre,descripcion,stock,activo&limit=1000`,
+    { headers }
+  );
+  if (!res.ok) return { totalPacks: 0, updatedPacks: 0 };
+
+  const packRows = await res.json();
+  if (!Array.isArray(packRows) || packRows.length === 0) {
+    return { totalPacks: 0, updatedPacks: 0 };
+  }
+
+  const bySku = new Map();
+  const byAltSku = new Map();
+  const byName = new Map();
+
+  for (const item of items) {
+    if (item.sku) bySku.set(String(item.sku).trim().toLowerCase(), item);
+    if (item.alt_sku) byAltSku.set(String(item.alt_sku).trim().toLowerCase(), item);
+    if (item.nombre) byName.set(String(item.nombre).trim().toLowerCase(), item);
+  }
+
+  const nowIso = new Date().toISOString();
+  let totalPacks = 0;
+  let updatedPacks = 0;
+
+  for (const pack of packRows) {
+    if (pack.activo === false) continue;
+    const meta = parsePackMeta(pack.descripcion);
+    if (!meta) continue;
+    totalPacks += 1;
+
+    const skuKey = meta.base_sku.toLowerCase();
+    const nameKey = meta.base_name.toLowerCase();
+    const baseItem =
+      (skuKey && (bySku.get(skuKey) || byAltSku.get(skuKey))) ||
+      (nameKey && byName.get(nameKey)) ||
+      null;
+
+    // Si el producto base desapareció de Fina, su stock efectivo es 0
+    const baseStock = baseItem ? Number(baseItem.stock || 0) : 0;
+    const nextStock = calculatePackStock(baseStock, meta.units);
+
+    if (Number(pack.stock ?? -1) === nextStock) continue;
+
+    const patchRes = await fetch(`${url}/rest/v1/productos?id=eq.${pack.id}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({
+        stock: nextStock,
+        actualizado_en: nowIso,
+      }),
+    });
+    if (patchRes.ok) {
+      updatedPacks += 1;
+    }
+  }
+
+  return { totalPacks, updatedPacks };
 }
 
 async function upsertProductsDirectRest(url, key, authBearer, items) {

@@ -23,6 +23,13 @@ import { fetchBcvRate } from '../lib/bcvService';
 import { STORE_COORDS, calculateDeliveryZone } from '../lib/delivery';
 import DeliveryMapPicker from './DeliveryMapPicker';
 import FramedProductImage from './FramedProductImage';
+import { syncBaseSeoMetadata, syncCatalogJsonLd } from '../lib/seo';
+import {
+  parsePackMeta,
+  stripPackMeta,
+  resolveEffectivePackStocks,
+  getMaxAllowedCartQty,
+} from '../../shared/packRules';
 
 const generateFallbackOrderId = () => `local-${Date.now()}`;
 const generateFallbackOrderNum = () => Math.floor(1000 + Math.random() * 9000);
@@ -193,6 +200,40 @@ export default function Storefront({ onAdminClick, session }) {
     return map;
   }, [categories]);
 
+  useEffect(() => {
+    if (quickViewProduct) {
+      const catLabel = categoryNameById.get(quickViewProduct.categoria_id) || 'Licores';
+      syncBaseSeoMetadata({
+        title: `${quickViewProduct.nombre} · B.B.T. Tienda de Licores`,
+        description: `${quickViewProduct.nombre} (${catLabel}) por $${formatPrice(
+          quickViewProduct.precio_usd
+        )} en Mérida. Disponible por delivery o retiro en C.C. Millenium.`,
+        imageUrl: quickViewProduct.imagen_url,
+      });
+    } else if (selectedCat !== 'Todas') {
+      const catName = categoryNameById.get(selectedCat);
+      syncBaseSeoMetadata({
+        title: catName
+          ? `${catName} en Mérida · B.B.T. Tienda de Licores`
+          : undefined,
+        description: catName
+          ? `Compra ${catName.toLowerCase()} en Mérida con stock actualizado en USD y Bs (BCV). Delivery rápido por zona o retiro en C.C. Millenium.`
+          : undefined,
+      });
+    } else {
+      syncBaseSeoMetadata();
+    }
+  }, [quickViewProduct, selectedCat, categoryNameById]);
+
+  const effectiveProducts = useMemo(
+    () => resolveEffectivePackStocks(products),
+    [products]
+  );
+
+  useEffect(() => {
+    syncCatalogJsonLd({ products: effectiveProducts, quickViewProduct, categoryNameById });
+  }, [effectiveProducts, quickViewProduct, categoryNameById]);
+
   const activeBanners = useMemo(() => banners.filter((b) => b.activo !== false), [banners]);
   const primaryHeroBanner = activeBanners[heroIndex % Math.max(1, activeBanners.length)] || null;
   const secondaryBanners = useMemo(
@@ -202,7 +243,7 @@ export default function Storefront({ onAdminClick, session }) {
 
   const filteredProducts = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    const list = products.filter((p) => {
+    const list = effectiveProducts.filter((p) => {
       if ((p.stock ?? 0) <= 0) return false;
       if (selectedCat !== 'Todas' && p.categoria_id !== selectedCat) return false;
       if (onlyFeatured && !p.destacado) return false;
@@ -210,7 +251,7 @@ export default function Storefront({ onAdminClick, session }) {
       const catName = (categoryNameById.get(p.categoria_id) || '').toLowerCase();
       return (
         p.nombre.toLowerCase().includes(q) ||
-        (p.descripcion || '').toLowerCase().includes(q) ||
+        stripPackMeta(p.descripcion || '').toLowerCase().includes(q) ||
         (p.sku || '').toLowerCase().includes(q) ||
         catName.includes(q)
       );
@@ -224,7 +265,7 @@ export default function Storefront({ onAdminClick, session }) {
       if (Boolean(b.destacado) !== Boolean(a.destacado)) return b.destacado ? 1 : -1;
       return a.nombre.localeCompare(b.nombre);
     });
-  }, [products, searchTerm, selectedCat, onlyFeatured, sortBy, categoryNameById]);
+  }, [effectiveProducts, searchTerm, selectedCat, onlyFeatured, sortBy, categoryNameById]);
 
   const totalPages = Math.max(1, Math.ceil(filteredProducts.length / itemsPerPage));
   const currentItems = useMemo(
@@ -244,7 +285,7 @@ export default function Storefront({ onAdminClick, session }) {
       setSelectedCat('Todas');
       setCurrentPage(1);
     } else if (banner.enlace_tipo === 'producto' && banner.enlace_valor) {
-      const target = products.find((p) => p.sku === banner.enlace_valor || p.id === banner.enlace_valor);
+      const target = effectiveProducts.find((p) => p.sku === banner.enlace_valor || p.id === banner.enlace_valor);
       if (target) setQuickViewProduct(target);
       return;
     }
@@ -254,10 +295,12 @@ export default function Storefront({ onAdminClick, session }) {
 
   const addToCart = (product) => {
     setCart((prev) => {
+      const maxAllowed = getMaxAllowedCartQty(product, prev, effectiveProducts);
+      if (maxAllowed <= 0) return prev;
       const existing = prev.find((item) => item.sku === product.sku);
       if (existing) {
         return prev.map((item) =>
-          item.sku === product.sku ? { ...item, qty: Math.min(item.qty + 1, product.stock) } : item
+          item.sku === product.sku ? { ...item, qty: Math.min(item.qty + 1, maxAllowed) } : item
         );
       }
       return [...prev, { ...product, qty: 1 }];
@@ -269,7 +312,8 @@ export default function Storefront({ onAdminClick, session }) {
       prev
         .map((item) => {
           if (item.sku !== sku) return item;
-          const nextQty = Math.max(0, Math.min(item.qty + delta, item.stock));
+          const maxAllowed = getMaxAllowedCartQty(item, prev, effectiveProducts);
+          const nextQty = Math.max(0, Math.min(item.qty + delta, maxAllowed));
           return { ...item, qty: nextQty };
         })
         .filter((item) => item.qty > 0)
@@ -554,6 +598,9 @@ export default function Storefront({ onAdminClick, session }) {
       </header>
 
       {/* Hero + Administrable Promotional Banners */}
+      {activeBanners.length === 0 && (
+        <h1 className="sr-only">B.B.T. Tienda de Licores · Delivery en Mérida</h1>
+      )}
       {activeBanners.length > 0 && (
         <section id="top" className="max-w-7xl w-full mx-auto px-4 md:px-8 pt-6 pb-4">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
@@ -876,7 +923,8 @@ export default function Storefront({ onAdminClick, session }) {
                           <button
                             type="button"
                             onClick={() => addToCart(product)}
-                            className="w-full py-2.5 px-3 bg-[#f8f6f1] border border-[#e2ddd2] hover:bg-[#141413] hover:text-white hover:border-[#141413] text-xs font-semibold rounded-sm transition-colors flex items-center justify-center gap-1.5 cursor-pointer uppercase"
+                            disabled={getMaxAllowedCartQty(product, cart, effectiveProducts) <= 0}
+                            className="w-full py-2.5 px-3 bg-[#f8f6f1] border border-[#e2ddd2] hover:bg-[#141413] hover:text-white hover:border-[#141413] text-xs font-semibold rounded-sm transition-colors flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 uppercase"
                           >
                             <Plus className="w-3.5 h-3.5" />
                             AGREGAR
@@ -898,7 +946,7 @@ export default function Storefront({ onAdminClick, session }) {
                               type="button"
                               aria-label="Aumentar cantidad"
                               onClick={() => updateQty(product.sku, 1)}
-                              disabled={qtyInCart >= product.stock}
+                              disabled={qtyInCart >= getMaxAllowedCartQty(product, cart, effectiveProducts)}
                               className="p-2.5 hover:bg-[#9a4d1c] transition-colors disabled:opacity-40 cursor-pointer"
                             >
                               <Plus className="w-3.5 h-3.5" />
@@ -1035,6 +1083,11 @@ export default function Storefront({ onAdminClick, session }) {
                 <h3 className="font-display text-xl font-semibold leading-snug mb-2 uppercase">
                   {quickViewProduct.nombre}
                 </h3>
+                {parsePackMeta(quickViewProduct.descripcion) && (
+                  <p className="text-xs font-mono-num font-semibold text-[#9a4d1c] mb-1.5 uppercase">
+                    PRESENTACIÓN DE {parsePackMeta(quickViewProduct.descripcion).units} UNIDADES
+                  </p>
+                )}
                 <p className="text-sm text-[#1e3a2f] font-semibold leading-relaxed uppercase">
                   DISPONIBLE POR DELIVERY O BUSCAR EN TIENDA
                 </p>
@@ -1053,11 +1106,15 @@ export default function Storefront({ onAdminClick, session }) {
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
+                    disabled={
+                      getQtyInCart(quickViewProduct.sku) >=
+                      getMaxAllowedCartQty(quickViewProduct, cart, effectiveProducts)
+                    }
                     onClick={() => {
                       addToCart(quickViewProduct);
                       setQuickViewProduct(null);
                     }}
-                    className="flex-1 py-3 px-4 bg-[#141413] text-white text-xs font-semibold rounded-sm hover:bg-[#9a4d1c] transition-colors cursor-pointer uppercase"
+                    className="flex-1 py-3 px-4 bg-[#141413] text-white text-xs font-semibold rounded-sm hover:bg-[#9a4d1c] transition-colors disabled:opacity-40 cursor-pointer uppercase"
                   >
                     AGREGAR A LA BOLSA
                   </button>
@@ -1145,7 +1202,7 @@ export default function Storefront({ onAdminClick, session }) {
                               <button
                                 type="button"
                                 onClick={() => updateQty(item.sku, 1)}
-                                disabled={item.qty >= item.stock}
+                                disabled={item.qty >= getMaxAllowedCartQty(item, cart, effectiveProducts)}
                                 className="p-1.5 hover:bg-[#f8f6f1] disabled:opacity-40 cursor-pointer"
                               >
                                 <Plus className="w-3.5 h-3.5" />

@@ -326,6 +326,7 @@ BEGIN
     SET activo = false,
         stock = 0
     WHERE (ultima_sincronizacion IS NOT NULL OR sku ~ '^[0-9a-fA-F]{24}$')
+      AND COALESCE(descripcion, '') NOT LIKE '%[BBT_PACK:%'
       AND NOT (LOWER(TRIM(sku)) = ANY(v_seen_skus))
       AND (COALESCE(activo, true) = true OR COALESCE(stock, 0) > 0);
   END IF;
